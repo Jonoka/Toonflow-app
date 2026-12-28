@@ -310,7 +310,7 @@ async function executeMedia(
   for (const file of checkpoint?.files ?? []) {
     const expected = join(outputDirectory, `${mediaType}${task!.taskId.replaceAll("-", "")}${file.index}.${mediaExtensions[file.mimeType]}`).replace(/\\/g, "/");
     if (file.path !== expected || file.mediaType !== mediaType) invalid("任务结果文件记录与原生成请求不匹配");
-    const { path } = await resolveWorkspacePath(directory, file.path);
+    const { path } = await resolveWorkspacePath(directory, file.path, true);
     try {
       const info = await stat(path);
       if (!info.isFile() || info.size > maxMediaSize) invalid("任务结果文件已被修改，不能覆盖");
@@ -435,7 +435,10 @@ async function executeMedia(
   try {
     signal?.throwIfAborted();
     let assets: MediaAsset[] | undefined;
-    if (checkpoint?.assets) assets = checkpoint.assets;
+    if (checkpoint?.assets) {
+      if (task?.resume) log?.enter("resume");
+      assets = checkpoint.assets;
+    }
     else if (execution) assets = await generateWithFailover();
     else assets = task?.resume ? await resumeAssets() : await submit();
     if (!Array.isArray(assets) || !assets.length) invalid("供应商未返回生成结果");

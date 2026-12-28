@@ -18,6 +18,7 @@ export type NodeGenerationTask = {
   modelId: string;
   state: "submitting" | NonNullable<NodeMediaTaskStatus["state"]>;
   resumable?: boolean;
+  downloadPending?: boolean;
   providerData?: unknown;
   recoveryData?: unknown;
   applied?: boolean;
@@ -74,22 +75,58 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     return tasks.length > 0 && tasks.every(task => task.state === "succeeded" && !task.applied && options?.retryApply?.(task));
   });
   const pendingApply = computed(() => pendingRecovery.value && canRetryApply.value);
+  const pendingDownload = computed(() => pendingRecovery.value && !canRetryApply.value && savedTasks().some(task => task.downloadPending === true));
   const costBlocked = computed(() => status.value === "preparing" || (!generating.value && !pendingRecovery.value && options?.quote?.blocked.value === true));
-  const taskStatus = (task: NodeGenerationTask) => ({ taskId: task.taskId, state: task.state, resumable: task.resumable });
+  const taskStatus = (task: NodeGenerationTask) => ({
+    taskId: task.taskId,
+    state: task.state,
+    resumable: task.resumable,
+    ...(task.downloadPending ? { downloadPending: true } : {}),
+  });
   const getStatus = () => {
     const tasks = savedTasks();
-    return { status: generating.value ? "running" : status.value, outputs: outputs.value, ...(error.value ? { error: error.value } : {}),
+    return {
+      status: generating.value ? "running" : status.value,
+      outputs: outputs.value,
+      ...(error.value ? { error: error.value } : {}),
       ...(pendingApply.value ? { pendingApply: true } : {}),
-      ...(tasks.length === 1 ? { task: taskStatus(tasks[0]!) } : tasks.length ? { tasks: tasks.map(taskStatus) } : {}) };
+      ...(pendingRecovery.value ? { pendingRecovery: true } : {}),
+      ...(pendingDownload.value ? { pendingDownload: true } : {}),
+      ...(tasks.length === 1 ? { task: taskStatus(tasks[0]!) } : tasks.length ? { tasks: tasks.map(taskStatus) } : {}),
+    };
   };
 
   nodeTools.register({
     name: "getGenerationStatus",
     description: options?.retryApply
-      ? "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出和最近一次错误。pendingApply 为 true 时再次生成仅重试原任务的结果处理，未完成的任务重新打开画布后自动复查"
-      : "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出和最近一次错误。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
+      ? "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出、最近一次错误及任务状态（不含上游凭据）。pendingRecovery 为 true（如 pendingDownload 下载失败或 pendingApply 待拼接）时调用 resumeGeneration 恢复原任务而不重新生成，cancelGeneration 显式放弃"
+      : "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出、最近一次错误及任务状态（不含上游凭据）。pendingRecovery 为 true（如 pendingDownload 下载失败或查询中断）时原任务已保留，可调用 resumeGeneration 恢复而不重新生成；确认失败的任务可直接重新生成，cancelGeneration 显式放弃",
     parameters: z.strictObject({}),
     execute: getStatus,
+  });
+  nodeTools.register({
+    name: "resumeGeneration",
+    description: "按当前节点已保存的 Toonflow taskId 恢复中断或下载失败的原生成任务，不重新提交上游付费生成。对进行中或已完成的原任务重复调用保持幂等；确认失败或已取消的任务不会恢复，返回不含上游凭据",
+    parameters: z.strictObject({
+      taskId: z.uuid().optional().describe("可选的 Toonflow taskId，用于核对要恢复的当前节点任务"),
+    }),
+    async execute({ taskId }, { signal }) {
+      signal?.throwIfAborted();
+      if (cancelling.value) throw new Error("任务正在取消，请稍后重试");
+      const tasks = savedTasks();
+      if (taskId && !tasks.some(task => task.taskId.toLowerCase() === taskId.toLowerCase())) {
+        throw new Error("当前节点不存在指定的任务 ID");
+      }
+      if (generating.value) return { ...getStatus(), resumed: false };
+      if (tasks.length && tasks.every(task => task.state === "succeeded" && task.applied)) {
+        return { ...getStatus(), resumed: false };
+      }
+      if (!pendingRecovery.value) throw new Error("当前节点没有可恢复的生成任务");
+      if (!options || !getPersistence?.()) throw new Error("画布尚未就绪，无法恢复生成任务");
+      if (tasks.some(foreign)) throw new Error("其他成员正在处理此节点任务，请等待完成");
+      void resume().catch(error => { if (!lifetime.signal.aborted) showNodeError(error, "生成任务恢复失败"); });
+      return { ...getStatus(), resumed: true };
+    },
   });
   nodeTools.register({
     name: "cancelGeneration",
@@ -117,7 +154,19 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
       && ["image", "video", "audio"].includes(task.mediaType);
   }
 
-  // ACT: 允许重试结果处理的节点保留整批已成功的任务，避免再次付费。其余失败即终态，卸载或画布已关闭时保留任务。
+  function isTerminalTask(task: NodeGenerationTask) {
+    return task.state === "failed" || task.state === "cancelled" || (task.state === "interrupted" && task.resumable === false);
+  }
+
+  function shouldPreserveRecovery(failure: unknown) {
+    if (canRetryApply.value) return true;
+    const tasks = savedTasks();
+    if (!tasks.length || tasks.some(isTerminalTask)) return false;
+    const info = failure as { mediaTaskResumable?: boolean; mediaTaskDisconnected?: boolean } | null;
+    return info?.mediaTaskResumable === true || info?.mediaTaskDisconnected === true;
+  }
+
+  // ACT: 可恢复的中断/下载失败与允许重试结果处理的节点保留原任务，避免取消或再次付费。其余终态失败结束任务，卸载或画布已关闭时保留任务。
   async function release() {
     if (canRetryApply.value) return;
     const tasks = savedTasks().filter(isPending);
@@ -126,6 +175,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     for (const task of tasks) {
       task.state = "failed";
       task.resumable = false;
+      task.downloadPending = undefined;
     }
     // 清理失败不覆盖原始错误，未落盘时下次打开仍按 ID 复查；归属无效或项目已移动的任务只在本节点结束，不请求服务端。
     await Promise.all(tasks.filter(task => ownsTask(task, context)).map(task => options.ai.cancelMedia(task.directory, task.taskId).catch(() => {})));
@@ -154,11 +204,12 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         if (typeof value.elapsed === "number" && savedTasks()[0]?.taskId === task.taskId) {
           progress.value = { startedAt: Math.min(progress.value?.startedAt ?? Infinity, Date.now() - value.elapsed) };
         }
-        const before = JSON.stringify([task.state, task.resumable, task.providerData]);
+        const before = JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData]);
         if (value.state) task.state = value.state;
         if (value.resumable !== undefined) task.resumable = value.resumable;
+        task.downloadPending = value.downloadPending === true ? true : undefined;
         if (value.providerData !== undefined) task.providerData = value.providerData;
-        if (before !== JSON.stringify([task.state, task.resumable, task.providerData])) {
+        if (before !== JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData])) {
           const current = getPersistence?.();
           if (!current) throw new Error("画布已关闭，无法保存任务状态");
           await current.save(signal);
@@ -220,6 +271,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     }));
     savedData.value.mediaTask = created.length === 1 ? created[0] : created;
     const tasks = savedTasks();
+    attemptedTaskId = tasks[0]!.taskId;
     if (execution) execution.taskId = tasks[0]!.taskId;
     try { await context.save(waitingSignal); }
     catch (error) {
@@ -281,7 +333,10 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         status.value = "idle";
         return;
       }
-      if (active.taskId && active.taskId === savedTasks()[0]?.taskId) await release();
+      if (active.taskId && active.taskId === savedTasks()[0]?.taskId) {
+        if (shouldPreserveRecovery(failure)) attemptedTaskId = active.taskId;
+        else await release();
+      }
       status.value = "failed";
       const message = (failure as { response?: { data?: { message?: string } } })?.response?.data?.message;
       error.value = failure instanceof Error && failure.name === "AbortError" ? "生成已取消"
@@ -342,10 +397,11 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         }
         const current = getPersistence?.();
         if (savedTasks()[0]?.taskId === tasks[0]!.taskId && current?.directory === context.directory && findNode(id) === node) {
-          const states = tasks.map(({ state, resumable }) => ({ state, resumable }));
+          const states = tasks.map(({ state, resumable, downloadPending }) => ({ state, resumable, downloadPending }));
           for (const task of tasks) {
             task.state = "cancelled";
             task.resumable = false;
+            task.downloadPending = undefined;
           }
           try { if (persist) await current.save(); }
           catch (error) {
@@ -376,5 +432,5 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   }, { deep: true, flush: "sync" });
   onScopeDispose(() => lifetime.abort());
 
-  return { generating, running, costBlocked, pendingRecovery, pendingApply, cancelling, progress, run, generate, generateBatch, resume, cancel: cancelGeneration };
+  return { generating, running, costBlocked, pendingRecovery, pendingApply, pendingDownload, cancelling, progress, run, generate, generateBatch, resume, cancel: cancelGeneration };
 }

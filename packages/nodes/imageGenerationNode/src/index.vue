@@ -101,6 +101,12 @@
               @update:ratio="modelMemory.remember"
               @update:other="modelMemory.remember" />
             <el-button v-if="editor?.mode === 'inpaint'" class="confirmButton" type="primary" :icon="IconCheck" :loading="editor.busy" :disabled="deleting || uploading || !generationPrompt" @click="confirmInpaint().catch(error => showNodeError(error, '重绘节点创建失败'))">确认</el-button>
+            <div v-else-if="pendingRecovery" class="generationActions">
+              <el-button text :disabled="cancelling || deleting || uploading || toolDialog?.busy || editor?.busy"
+                @click="generationState.cancel().catch(error => showNodeError(error, '放弃任务失败'))">放弃任务</el-button>
+              <el-button :disabled="cancelling || deleting || uploading || toolDialog?.busy || editor?.busy"
+                @click="generationState.resume().catch(error => showNodeError(error, pendingDownload ? '重试下载失败' : '图片任务复查失败'))">{{ pendingDownload ? "重试下载" : "恢复任务" }}</el-button>
+            </div>
             <div v-else class="generationActions">
               <mediaPrice v-if="priceInput" :quote="mediaQuote" />
               <el-button
@@ -266,7 +272,7 @@ const generationState = useNodeGeneration(outputs, () => generationController?.a
     return generateInpaint(recovery.input, recovery.inpaint, signal, results.filter(result => result.mediaType === "image"));
   },
 });
-const { generating, running, costBlocked, pendingRecovery, cancelling } = generationState;
+const { generating, running, costBlocked, pendingRecovery, pendingDownload, cancelling } = generationState;
 watch(generating, value => {
   if (!value && (modelsRefreshPending || !models.value.length)) void refreshProviderModels();
 });
@@ -536,7 +542,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "generateImage",
-  description: "启动此节点的后台普通图片生成，使用普通生成提示词、模型、分辨率、比例和参考图片；局部重绘模式下须先退出；立即返回已开始，用 getGenerationStatus 查询完成结果，cancelGeneration 停止生成",
+  description: "启动此节点的后台普通图片生成，使用普通生成提示词、模型、分辨率、比例和参考图片；局部重绘模式下须先退出；立即返回已开始，用 getGenerationStatus 查询完成结果，可恢复的中断或下载失败用 resumeGeneration 恢复原任务，cancelGeneration 停止生成",
   parameters: z.strictObject({}),
   execute(_args, { signal }) {
     signal?.throwIfAborted();

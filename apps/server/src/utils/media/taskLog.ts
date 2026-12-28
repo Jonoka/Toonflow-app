@@ -47,7 +47,7 @@ export async function openTaskLog(options: {
     const saved = JSON.parse((await readFile((await resolveWorkspacePath(cwd, path)).path)).toString("utf8")) as Partial<LogFile>;
     if (saved.toonflowTaskLog === true && saved.taskId === taskId && Array.isArray(saved.entries)) {
       file.entries = saved.entries;
-      file.providerTaskId = saved.providerTaskId;
+      if (detailed) file.providerTaskId = saved.providerTaskId;
     }
   } catch { /* 第一次运行，或原记录已被删除、损坏时重新记录。 */ }
   let current = file.entries.findLast(entry => entry.type === "stage")?.stage;

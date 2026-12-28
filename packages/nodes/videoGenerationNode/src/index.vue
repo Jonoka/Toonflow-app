@@ -143,6 +143,12 @@
               <el-button :disabled="cancelling || deleting || uploading || actions?.processing"
                 @click="generationState.resume().catch(error => showNodeError(error, '视频拼接失败'))">重试拼接</el-button>
             </div>
+            <div v-else-if="pendingRecovery" class="generationActions">
+              <el-button text :disabled="cancelling || deleting || uploading || actions?.processing"
+                @click="generationState.cancel().catch(error => showNodeError(error, '放弃任务失败'))">放弃任务</el-button>
+              <el-button :disabled="cancelling || deleting || uploading || actions?.processing"
+                @click="generationState.resume().catch(error => showNodeError(error, pendingDownload ? '重试下载失败' : '视频任务复查失败'))">{{ pendingDownload ? "重试下载" : "恢复任务" }}</el-button>
+            </div>
             <div v-else class="generationActions">
               <mediaPrice v-if="priceInput" :quote="mediaQuote" />
               <el-button
@@ -661,7 +667,7 @@ const generationState = useNodeGeneration(outputs, () => generationController?.a
     return clips.every(clip => typeof clip?.source === "string") ? applyRetake(tasks[0]!.directory, results, clips as RetakeRecovery[], signal) : Promise.resolve(results[0] ?? []);
   },
 });
-const { generating, running, costBlocked, pendingRecovery, pendingApply, cancelling, progress } = generationState;
+const { generating, running, costBlocked, pendingRecovery, pendingApply, pendingDownload, cancelling, progress } = generationState;
 // 生成遮罩显示“生成中(14s)”，秒数从提交算起；其他成员的任务没有进度，只显示“生成中”。
 const now = ref(Date.now());
 watch(() => !!progress.value, (active, _previous, onCleanup) => {
@@ -1097,7 +1103,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "generateVideo",
-  description: "启动此节点的后台视频生成，使用当前提示词、模型、模式、时长、分辨率、比例和参考素材；立即返回已开始，用 getGenerationStatus 查询完成结果，cancelGeneration 停止生成",
+  description: "启动此节点的后台视频生成，使用当前提示词、模型、模式、时长、分辨率、比例和参考素材；立即返回已开始，用 getGenerationStatus 查询完成结果，可恢复的中断或下载失败用 resumeGeneration 恢复原任务，cancelGeneration 停止生成",
   parameters: z.strictObject({}),
   execute(_args, { signal }) {
     signal?.throwIfAborted();
