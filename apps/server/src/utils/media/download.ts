@@ -64,6 +64,11 @@ type ContentRangeInfo = {
   total: number;
 };
 
+type ByteStreamReader = {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(reason?: unknown): Promise<void>;
+};
+
 export function createDownloadSemaphore(limit = maxConcurrentDownloads): DownloadSemaphore {
   let active = 0;
   const waiters: Array<{ grant: () => void; cleanup: () => void }> = [];
@@ -294,7 +299,7 @@ export async function downloadMediaAsset(url: string, options: DownloadMediaAsse
         else signal.addEventListener("abort", onExternalAbort, { once: true });
       }
 
-      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let reader: ByteStreamReader | undefined;
       let retryAfterMs: number | undefined;
       let attemptError: DownloadError | undefined;
       let didReset = false;

@@ -37,6 +37,16 @@ type ContentRange = {
   total: number;
 };
 
+type ByteStreamReadResult = {
+  done: boolean;
+  value?: Uint8Array;
+};
+
+type ByteStreamReader = {
+  read(): Promise<ByteStreamReadResult>;
+  cancel(reason?: unknown): Promise<void>;
+};
+
 /** 按 RFC 3986 编码：只留字母、数字和 -_.~，其余字节（含中文的 UTF-8 字节）写成大写的 %XX；keepSlash 时保留 /（用于路径）。 */
 export function percentEncode(text: string, keepSlash = false) {
   const encoded = encodeURIComponent(text).replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -250,7 +260,7 @@ export function createObjectStore(options: ObjectStoreOptions): StorageBackend {
       let consecutiveFailures = 0;
       let cancelled = false;
       let activeController: AbortController | undefined;
-      let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let activeReader: ByteStreamReader | undefined;
       let activeSkip = 0;
       let activeExpectedEnd: number | undefined;
 
@@ -430,7 +440,7 @@ export function createObjectStore(options: ObjectStoreOptions): StorageBackend {
               }
             }
 
-            let readResult: ReadableStreamReadResult<Uint8Array>;
+            let readResult: ByteStreamReadResult;
             try {
               readResult = await activeReader!.read();
             } catch (cause) {
