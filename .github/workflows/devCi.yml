@@ -1,0 +1,509 @@
+name: Dev CI
+
+on:
+  push:
+    branches:
+      - "custom/**"
+      - "!custom/stable"
+      - "Jonoka/**"
+      - "dev/**"
+  workflow_dispatch:
+    inputs:
+      buildWindowsX64:
+        description: 构建未签名 Windows x64 测试安装包并上传 Artifact
+        type: boolean
+        default: false
+      appVersion:
+        description: 可选测试安装包版本号（X.Y.Z），留空使用 appVersion.ts 默认值
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devCi-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'push' }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 开发分支全量校验
+    if: github.repository == 'Jonoka/Toonflow-app'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: 安装锁定依赖
+        run: bun install --frozen-lockfile
+      - name: 准备 Electrobun SDK
+        run: bun apps/desktop/node_modules/electrobun/bin/electrobun.cjs prepare
+      - name: 静态卫生、路由注册与技能元数据校验
+        run: |
+          bun -e '
+          import { readFileSync, statSync } from "@toonflow/file";
+          import { relative } from "node:path";
+
+          const lsResult = Bun.spawnSync(["git", "ls-files", "-z"], { stdout: "pipe", stderr: "inherit" });
+          if (lsResult.exitCode !== 0) throw new Error("读取 git 已跟踪文件列表失败");
+          const trackedFiles = lsResult.stdout.toString("utf8").split("\0").filter(Boolean);
+
+          const forbiddenPathRules = [
+            /^(data|build|work|backup)\//,
+            /(^|\/)\.env($|\.(?!example$))/,
+            /(^|\/)(\.DS_Store|Thumbs\.db)$/,
+            /\.(p12|pfx|p8|keychain|keychain-db|log)$/i,
+            /(^|\/)id_(rsa|ed25519|ecdsa)(\.pub)?$/,
+          ];
+          const forbiddenPaths = trackedFiles.filter(filePath => forbiddenPathRules.some(rule => rule.test(filePath)));
+          if (forbiddenPaths.length) {
+            throw new Error(`发现不应提交到公开仓库的文件：\n${forbiddenPaths.join("\n")}`);
+          }
+
+          const binaryExt = /\.(png|jpe?g|webp|gif|ico|icns|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|zip|tar|gz|zst|7z|pdf|wasm|exe|dll|so|dylib|node|bin|onnx|nupkg|deb|pkg|apk)$/i;
+          const pemPrivateKey = /^-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\r?$/m;
+          const leakedKeys: string[] = [];
+          for (const filePath of trackedFiles) {
+            if (binaryExt.test(filePath)) continue;
+            const info = statSync(filePath);
+            if (!info.isFile() || info.size > 2 * 1024 * 1024) continue;
+            const content = readFileSync(filePath, "utf8");
+            if (pemPrivateKey.test(content)) leakedKeys.push(filePath);
+          }
+          if (leakedKeys.length) {
+            throw new Error(`检测到疑似私钥内容：\n${leakedKeys.join("\n")}`);
+          }
+
+          function fileNameToRoutePath(fileName: string) {
+            let routePath = fileName.replace(/\.ts$/, "").replaceAll("\\", "/");
+            routePath = routePath.replace(/\[([^\]]+)\]/g, (_, p1: string) => (p1.startsWith("...") ? "*" : `:${p1}`));
+            if (routePath === "index") return "/";
+            routePath = routePath.replace(/\/index$/, "");
+            return "/" + routePath.replace(/\/+/g, "/").replace(/\/$/, "");
+          }
+          const expectedRoutes = new Map<string, string>();
+          for (const routeFile of new Bun.Glob("apps/server/src/routes/**/*.ts").scanSync(".")) {
+            const rel = relative("apps/server/src/routes", routeFile).replaceAll("\\", "/");
+            const importPath = `./routes/${rel.replace(/\.ts$/, "")}`;
+            expectedRoutes.set(importPath, `/api${fileNameToRoutePath(rel)}`);
+          }
+          const routerSource = readFileSync("apps/server/src/router.ts", "utf8");
+          const importMap = new Map<string, string>();
+          for (const match of routerSource.matchAll(/^import (route\d+) from "([^"]+)";$/gm)) {
+            importMap.set(match[1]!, match[2]!);
+          }
+          const registeredRoutes = new Map<string, string>();
+          for (const match of routerSource.matchAll(/^\s*app\.use\("([^"]+)", (route\d+)\);$/gm)) {
+            const importPath = importMap.get(match[2]!);
+            if (!importPath) throw new Error(`apps/server/src/router.ts 引用了未导入变量：${match[2]}`);
+            if (registeredRoutes.has(importPath)) throw new Error(`apps/server/src/router.ts 重复注册路由：${importPath}`);
+            registeredRoutes.set(importPath, match[1]!);
+          }
+          const missingRoutes = [...expectedRoutes.keys()].filter(key => !registeredRoutes.has(key));
+          const extraRoutes = [...registeredRoutes.keys()].filter(key => !expectedRoutes.has(key));
+          const mismatchedRoutes = [...expectedRoutes.entries()].filter(([key, value]) => registeredRoutes.get(key) !== value);
+          if (missingRoutes.length || extraRoutes.length || mismatchedRoutes.length) {
+            throw new Error(JSON.stringify({ missingRoutes, extraRoutes, mismatchedRoutes }, null, 2));
+          }
+
+          const skillFiles = [...new Bun.Glob("packages/skills/*/SKILL.md").scanSync(".")].sort();
+          if (!skillFiles.length) throw new Error("未找到内置技能 SKILL.md");
+          for (const skillFile of skillFiles) {
+            const text = readFileSync(skillFile, "utf8");
+            const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1];
+            if (!frontmatter || !/^name:\s*\S+/m.test(frontmatter) || !/^description:\s*\S+/m.test(frontmatter)) {
+              throw new Error(`技能元数据缺失 name 或 description：${skillFile}`);
+            }
+          }
+
+          const runtimeInfo = JSON.parse(readFileSync("apps/desktop/runtimeInfo.json", "utf8")) as {
+            version?: string;
+            platforms?: Record<string, { archiveSha256?: string; executableSha256?: string; archiveSize?: number; executableSize?: number }>;
+          };
+          const winRuntime = runtimeInfo.platforms?.["windows-x64"];
+          if (!runtimeInfo.version || !/^\d+\.\d+\.\d+$/.test(runtimeInfo.version)
+            || !winRuntime || !/^[a-f0-9]{64}$/.test(winRuntime.archiveSha256 ?? "")
+            || !/^[a-f0-9]{64}$/.test(winRuntime.executableSha256 ?? "")) {
+            throw new Error("apps/desktop/runtimeInfo.json 缺少有效的 windows-x64 校验元数据");
+          }
+
+          console.log(`静态校验通过：已跟踪文件 ${trackedFiles.length} 个，服务端路由 ${expectedRoutes.size} 条，内置技能 ${skillFiles.length} 个`);
+          '
+      - name: 全量工作区类型检查
+        id: typecheck
+        run: |
+          bun -e '
+          import { readFileSync, writeFileSync } from "@toonflow/file";
+          import { availableParallelism } from "node:os";
+          import { dirname } from "node:path";
+
+          const rootPkg = JSON.parse(readFileSync("package.json", "utf8")) as { workspaces?: string[] };
+          const patterns = rootPkg.workspaces ?? [];
+          const packageDirs = new Set<string>();
+          for (const pattern of patterns) {
+            for (const manifest of new Bun.Glob(`${pattern}/package.json`).scanSync(".")) {
+              packageDirs.add(dirname(manifest));
+            }
+          }
+          const targets: { dir: string; name: string }[] = [];
+          const skipped: string[] = [];
+          for (const dir of [...packageDirs].sort()) {
+            const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8")) as {
+              name?: string;
+              scripts?: Record<string, string>;
+            };
+            const name = pkg.name ?? dir;
+            if (pkg.scripts?.typecheck) targets.push({ dir, name });
+            else skipped.push(`${name} (${dir})`);
+          }
+          if (!targets.length) throw new Error("未发现可执行 typecheck 的工作区包");
+          console.log(`待执行类型检查工作区包：${targets.length} 个（跳过无 typecheck 脚本：${skipped.join(", ") || "无"}）`);
+
+          // ACT: Linux 环境下直接按实际目录执行各工作区 typecheck，规避 Bun --filter 对小驼峰目录解析异常并保证零遗漏。
+          const concurrency = Math.max(1, Math.min(4, availableParallelism()));
+          let cursor = 0;
+          const failures: { name: string; dir: string; code: number; output: string }[] = [];
+
+          async function worker() {
+            while (cursor < targets.length) {
+              const index = cursor++;
+              const item = targets[index]!;
+              const started = performance.now();
+              const proc = Bun.spawn([process.execPath, "run", "--cwd", item.dir, "typecheck"], {
+                stdout: "pipe",
+                stderr: "pipe",
+                env: process.env,
+              });
+              const [stdout, stderr, code] = await Promise.all([
+                new Response(proc.stdout).text(),
+                new Response(proc.stderr).text(),
+                proc.exited,
+              ]);
+              const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+              if (code === 0) {
+                console.log(`[OK] (${index + 1}/${targets.length}) ${item.name} (${item.dir}) ${elapsed}s`);
+              } else {
+                const output = `${stdout}${stderr}`.trim();
+                console.error(`[FAIL] (${index + 1}/${targets.length}) ${item.name} (${item.dir}) exit=${code} ${elapsed}s\n${output}`);
+                failures.push({ name: item.name, dir: item.dir, code, output });
+              }
+            }
+          }
+
+          await Promise.all(Array.from({ length: concurrency }, () => worker()));
+          writeFileSync(process.env.GITHUB_OUTPUT!, `checkedCount=${targets.length}\nfailedCount=${failures.length}\n`, { flag: "a" });
+          if (failures.length) {
+            throw new Error(`全量类型检查失败：${failures.length}/${targets.length} 个包未通过（${failures.map(f => f.name).join(", ")}）`);
+          }
+          console.log(`全量类型检查全部通过：${targets.length}/${targets.length}`);
+          '
+      - name: 验证独立版生产构建与输出非空
+        run: |
+          bun run build:server
+          bun -e '
+          import { readdirSync, statSync } from "@toonflow/file";
+
+          const requiredFiles = [
+            "build/server/index.js",
+            "build/server/siteInfo.json",
+            "build/web/index.html",
+            "build/skills/workflow/SKILL.md",
+            "build/multiTenant/installed.json",
+          ];
+          for (const filePath of requiredFiles) {
+            const info = statSync(filePath);
+            if (!info.isFile() || info.size === 0) throw new Error(`构建产物缺失或为空：${filePath}`);
+          }
+          for (const directory of ["build/mcp", "build/nodes", "build/tools", "build/ext"]) {
+            if (!readdirSync(directory).length) throw new Error(`构建输出目录为空：${directory}`);
+          }
+          console.log("独立版生产构建产物校验通过");
+          '
+      - name: 输出校验摘要
+        if: always()
+        env:
+          checkedCount: ${{ steps.typecheck.outputs.checkedCount }}
+          failedCount: ${{ steps.typecheck.outputs.failedCount }}
+          eventName: ${{ github.event_name }}
+          dispatchBuildWin: ${{ inputs.buildWindowsX64 }}
+          headCommitMessage: ${{ github.event.head_commit.message }}
+        run: |
+          winNote='未请求（在推送 HEAD 提交信息中加入 `[build-win-x64]`，或在默认分支存在该工作流后通过 `workflow_dispatch` 勾选 `buildWindowsX64` 按需触发）'
+          if [[ "$eventName" == "workflow_dispatch" && "$dispatchBuildWin" == "true" ]]; then
+            winNote='已通过 workflow_dispatch 请求（校验通过后执行）'
+          elif [[ "$eventName" == "push" ]] && printf '%s' "$headCommitMessage" | grep -Fqi '[build-win-x64]'; then
+            winNote='已通过提交标记 `[build-win-x64]` 请求（校验通过后执行）'
+          fi
+          {
+            echo "## Dev CI 校验摘要"
+            echo ""
+            printf -- '- **分支**：`%s`\n' "$GITHUB_REF_NAME"
+            printf -- '- **提交**：`%s`\n' "$GITHUB_SHA"
+            printf -- '- **已检查工作区包**：%s（失败：%s）\n' "${checkedCount:-0}" "${failedCount:-0}"
+            printf -- '- **Windows x64 测试安装包构建**：%s\n' "$winNote"
+            echo "- **校验边界**：已覆盖锁定依赖安装、静态卫生/路由/技能元数据校验、全量工作区类型检查与独立版生产构建；不调用真实上游模型或外部服务，不执行代码签名、Release 或部署。"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  buildWindowsX64:
+    name: 构建 Windows x64 测试安装包
+    needs: check
+    if: >-
+      github.repository == 'Jonoka/Toonflow-app' &&
+      (
+        (github.event_name == 'workflow_dispatch' && inputs.buildWindowsX64) ||
+        (github.event_name == 'push' && contains(format('{0}', github.event.head_commit.message), '[build-win-x64]'))
+      )
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: 确认运行器环境与测试版本号
+        id: config
+        env:
+          inputAppVersion: ${{ inputs.appVersion }}
+        run: |
+          bun -e '
+          import { appendFileSync } from "node:fs";
+          import { appVersion } from "./appVersion.ts";
+
+          if (process.platform !== "win32" || process.arch !== "x64") {
+            throw new Error(`运行器环境与目标不一致：${process.platform}/${process.arch}`);
+          }
+          const raw = (process.env.inputAppVersion ?? "").trim().replace(/^v/, "");
+          const version = raw || appVersion;
+          if (!/^\d+\.\d+\.\d+$/.test(version) || version.split(".").some(part => Number(part) > 65534)) {
+            throw new Error(`Windows 版本号必须为 X.Y.Z 且每段不超过 65534：${version}`);
+          }
+          const shortSha = (process.env.GITHUB_SHA ?? "").slice(0, 8);
+          const installerName = `toonflow-${version}-Setup.exe`;
+          appendFileSync(process.env.GITHUB_OUTPUT!, [
+            `version=${version}`,
+            `shortSha=${shortSha}`,
+            `installerName=${installerName}`,
+            "",
+          ].join("\n"));
+          console.log(`构建目标：windows-x64，测试版本号：${version}，产物：${installerName}`);
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 安装锁定依赖
+        run: |
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 准备 Electrobun SDK
+        run: |
+          bun apps/desktop/node_modules/electrobun/bin/electrobun.cjs prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 准备 NSIS
+        run: |
+          $nsisPath = 'C:/Program Files (x86)/NSIS/makensis.exe'
+          if (!(Test-Path -LiteralPath $nsisPath)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS 安装失败' }
+          }
+          if (!(Test-Path -LiteralPath $nsisPath)) { throw '找不到 makensis.exe' }
+          "NSIS_PATH=$nsisPath" >> $env:GITHUB_ENV
+      - name: 构建未签名 Windows x64 测试安装包
+        # ACT: 使用原生 PowerShell，避免 Git Bash 的 GNU tar 将 Windows 盘符识别为远程主机；显式清除签名环境变量。
+        env:
+          appVersion: ${{ steps.config.outputs.version }}
+          generateUpdatePatch: "0"
+          macCodesign: "0"
+        run: |
+          Remove-Item Env:windowsSigningThumbprint, Env:windowsSignToolPath, Env:windowsSigningTimestampUrl -ErrorAction SilentlyContinue
+          & "$env:SystemRoot/System32/tar.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun run package:desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 校验安装包产物、内容完整性与敏感信息隔离
+        id: verify
+        env:
+          appVersion: ${{ steps.config.outputs.version }}
+          installerName: ${{ steps.config.outputs.installerName }}
+        run: |
+          $installerPath = Join-Path 'build/desktop/artifacts' $env:installerName
+          if (!(Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "未找到 Windows x64 安装包：$installerPath"
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installerPath
+          if ($signature.Status -ne 'NotSigned') {
+            throw "测试构建要求禁用代码签名，当前签名状态异常：$($signature.Status)"
+          }
+          bun -e '
+          import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "@toonflow/file";
+          import { file, write } from "@toonflow/file/bun";
+          import { join } from "node:path";
+
+          const version = process.env.appVersion!;
+          const installerName = process.env.installerName!;
+          const artifactDir = "build/desktop/artifacts";
+          const installerPath = join(artifactDir, installerName);
+          const installerStat = statSync(installerPath);
+          if (!installerStat.isFile() || installerStat.size < 1024 * 1024) {
+            throw new Error(`安装包体积异常（${installerStat.size} 字节）：${installerPath}`);
+          }
+          const header = await file(installerPath).slice(0, 2).bytes();
+          if (header.byteLength !== 2 || header[0] !== 0x4d || header[1] !== 0x5a) {
+            throw new Error(`安装包缺少有效 Windows PE (MZ) 文件头：${installerPath}`);
+          }
+
+          const manifest = JSON.parse(readFileSync(join(artifactDir, "stable-win-x64-update.json"), "utf8")) as {
+            version?: string;
+            platform?: string;
+            arch?: string;
+            hash?: string;
+            artifact?: { file?: string };
+          };
+          const checksum = JSON.parse(readFileSync(join(artifactDir, "stable-win-x64-checksum.json"), "utf8")) as {
+            hash?: string;
+            tarSize?: number;
+            tarSha256?: string;
+          };
+          if (manifest.version !== version || manifest.platform !== "win" || manifest.arch !== "x64" || !manifest.artifact?.file) {
+            throw new Error("更新清单版本、平台或归档信息不匹配");
+          }
+          if (checksum.hash !== manifest.hash || !Number.isSafeInteger(checksum.tarSize) || !checksum.tarSize || !/^[a-f0-9]{64}$/.test(checksum.tarSha256 ?? "")) {
+            throw new Error("归档校验清单无效或与更新清单不一致");
+          }
+
+          const verifyDir = join(process.env.RUNNER_TEMP!, "toonflowWinVerify");
+          rmSync(verifyDir, { recursive: true, force: true });
+          mkdirSync(verifyDir, { recursive: true });
+          let archiveEntries: string[] = [];
+          try {
+            const archivePath = join(artifactDir, manifest.artifact.file);
+            const tarBytes = Bun.zstdDecompressSync(await file(archivePath).arrayBuffer());
+            if (tarBytes.byteLength !== checksum.tarSize) {
+              throw new Error(`归档解压大小与校验清单不一致：${tarBytes.byteLength} !== ${checksum.tarSize}`);
+            }
+            const tarDigest = new Bun.CryptoHasher("sha256").update(tarBytes).digest("hex");
+            if (tarDigest !== checksum.tarSha256) {
+              throw new Error("归档解压内容 SHA-256 与校验清单不一致");
+            }
+            const tarFile = join(verifyDir, "app.tar");
+            await write(tarFile, tarBytes);
+            const systemTar = join(process.env.SystemRoot!, "System32", "tar.exe");
+            const listing = Bun.spawnSync([systemTar, "-tf", tarFile], { stdout: "pipe", stderr: "pipe" });
+            if (listing.exitCode !== 0) {
+              throw new Error(`列举归档内容失败：${listing.stderr.toString("utf8")}`);
+            }
+            archiveEntries = listing.stdout
+              .toString("latin1")
+              .split(/\r?\n/)
+              .map(entry => entry.trim().replaceAll("\\", "/").replace(/^\.\//, ""))
+              .filter(Boolean);
+            const entrySet = new Set(archiveEntries);
+            const requiredEntries = [
+              "toonflow/bin/launcher.exe",
+              "toonflow/bin/msvcp140.dll",
+              "toonflow/bin/vcruntime140.dll",
+              "toonflow/Resources/main.js",
+              "toonflow/Resources/version.json",
+              "toonflow/Resources/app/bun/ffmpegWorker.js",
+              "toonflow/Resources/app/views/mainview/index.html",
+              "toonflow/Resources/app/skills/workflow/SKILL.md",
+              "toonflow/Resources/app/startupLauncher.exe",
+              "toonflow/Resources/app/protocolLauncher.exe",
+              "toonflow/Resources/app/saveFileDialog.exe",
+              "toonflow/Resources/app/updateHelper.exe",
+              "toonflow/Resources/app/runtimeDownloader.exe",
+            ];
+            const missingEntries = requiredEntries.filter(name => !entrySet.has(name));
+            if (missingEntries.length) {
+              throw new Error(`安装包核心内容缺失：\n${missingEntries.join("\n")}`);
+            }
+
+            const alwaysForbidden = [
+              /(^|\/)\.env($|\.(?!example$))/i,
+              /(^|\/)settings\.json$/i,
+              /^toonflow\/(?:Resources\/app\/)?data\//i,
+              /\.(p12|pfx|p8|keychain|keychain-db|log)$/i,
+              /(^|\/)id_(rsa|ed25519|ecdsa)(\.pub)?$/i,
+              /(^|\/)\.git\//i,
+              /(^|\/)(\.DS_Store|Thumbs\.db)$/i,
+            ];
+            const leakedEntries = archiveEntries.filter(name => {
+              if (alwaysForbidden.some(rule => rule.test(name))) return true;
+              if (!name.startsWith("toonflow/Resources/app/bun/node_modules/") && /\.(pem|key)$/i.test(name)) return true;
+              return false;
+            });
+            if (leakedEntries.length) {
+              throw new Error(`安装包内容疑似包含敏感或本机文件，已中止上传：\n${leakedEntries.join("\n")}`);
+            }
+          } finally {
+            rmSync(verifyDir, { recursive: true, force: true });
+          }
+
+          const hasher = new Bun.CryptoHasher("sha256");
+          for await (const chunk of file(installerPath).stream()) hasher.update(chunk);
+          const installerSha256 = hasher.digest("hex");
+
+          const stageDir = "build/desktop/ciArtifact";
+          rmSync(stageDir, { recursive: true, force: true });
+          mkdirSync(stageDir, { recursive: true });
+          copyFileSync(installerPath, join(stageDir, installerName));
+          writeFileSync(join(stageDir, `${installerName}.sha256`), `${installerSha256}  ${installerName}\n`, "utf8");
+
+          const stagedFiles = readdirSync(stageDir).sort();
+          const expectedStaged = [installerName, `${installerName}.sha256`].sort();
+          if (JSON.stringify(stagedFiles) !== JSON.stringify(expectedStaged)) {
+            throw new Error(`待上传目录文件集合异常：${stagedFiles.join(", ")}`);
+          }
+          for (const name of stagedFiles) {
+            if (!statSync(join(stageDir, name)).size) throw new Error(`待上传文件为空：${name}`);
+          }
+
+          writeFileSync(process.env.GITHUB_OUTPUT!, [
+            `installerSize=${installerStat.size}`,
+            `installerSha256=${installerSha256}`,
+            `archiveEntries=${archiveEntries.length}`,
+            "",
+          ].join("\n"), { flag: "a" });
+          console.log(`产物校验通过：${installerName}（${(installerStat.size / 1024 / 1024).toFixed(2)} MiB，归档条目 ${archiveEntries.length}，SHA-256 ${installerSha256}）`);
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 上传 Windows x64 测试安装包 Artifact
+        id: artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: toonflow-dev-${{ steps.config.outputs.version }}-windows-x64-${{ steps.config.outputs.shortSha }}
+          path: build/desktop/ciArtifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: 输出构建产物摘要
+        env:
+          artifactUrl: ${{ steps.artifact.outputs.artifact-url }}
+          installerName: ${{ steps.config.outputs.installerName }}
+          installerSize: ${{ steps.verify.outputs.installerSize }}
+          installerSha256: ${{ steps.verify.outputs.installerSha256 }}
+          archiveEntries: ${{ steps.verify.outputs.archiveEntries }}
+        run: |
+          $sizeMiB = [Math]::Round([double]$env:installerSize / 1MB, 2)
+          @(
+            "## Windows x64 测试安装包产物"
+            ""
+            "- **Artifact 下载**：[下载 $($env:installerName)]($($env:artifactUrl))"
+            "- **安装包文件名**：``$($env:installerName)``（$sizeMiB MiB，未签名测试构建）"
+            "- **SHA-256**：``$($env:installerSha256)``"
+            "- **归档校验条目数**：$($env:archiveEntries)（已核验核心应用文件及技能存在、无敏感/本机数据泄露）"
+            "- **发布与签名状态**：未签名、未发布 Release、未上传更新托管服务。"
+            ""
+          ) -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
