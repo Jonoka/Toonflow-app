@@ -70,7 +70,7 @@
 | S5 | [生成与返修](../../methods/generationAndRevision.md)；[声音](../../methods/sound.md) 一 | 模型唱不好：先录好歌轨，口型镜关掉生成音频，嘴型按歌轨写，后期铺轨 |
 | S6 | [声音](../../methods/sound.md) 六、九 | 严格按歌对位，宁可画面短一点不拖过乐句 |
 
-用 Seedance 还是 MiniMax H3：口型镜多、要音画同步，优先 H3；长镜头、空间与光要求高，用 Seedance。一条片只用一套格式。
+用 Seedance 还是 MiniMax H3：口型镜多、要音画同步，优先 H3；长镜头、空间与光要求高，用 Seedance。实际模型以当前 Toonflow 运行时开放线路为准（如 `kling-4.5-s`、`kling-4.5-t`、`Muse 2.0`，见 [长片规划与运行时能力边界](../../methods/longVideoPlanning.md)），按其单次上下限与分辨率约束排段，提示词沿用最接近的结构格式；一条片只用一套格式。
 
 本类目用不上：脚本与口播。
 

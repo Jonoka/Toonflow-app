@@ -110,10 +110,10 @@ references/
   responseStyle.md            怎么跟小白说话
   globalStyle.md            怎么定画风、怎么冻结
   preferences.md                偏好建议值与 AGENTS.md 模板
-  methods/                各自独立，由 SOP 第六节调用
+  methods/                各自独立，由 SOP 第六节调用（标注全局的除外）
     storyDevelopment.md  scriptsAndNarration.md  assetDesign.md  lightingAndColor.md
     shotDesign.md    segmentationAndAssembly.md  actingAndMovement.md  sound.md
-    promptWriting.md  generationAndRevision.md  canvasAndDelivery.md
+    promptWriting.md  generationAndRevision.md  canvasAndDelivery.md  longVideoPlanning.md
     formatRules/  script.md  assets.md  seedance.md  minimaxH3.md
 ```
 
