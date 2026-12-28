@@ -154,6 +154,7 @@ export type NodeMediaTaskStatus = {
   taskId: string;
   state?: "running" | "interrupted" | "succeeded" | "failed" | "cancelled";
   resumable?: boolean;
+  downloadPending?: boolean;
   providerData?: unknown;
   nodeId?: string;
   canvasPath?: string;
@@ -168,7 +169,7 @@ export type NodeMediaTaskOptions = {
   onStatus?: (status: NodeMediaTaskStatus) => void | Promise<void>;
   isCancelled?: () => boolean;
 };
-type PendingMediaTask = { directory: string; failedAt?: number; resume?: boolean; onStatus?: NodeMediaTaskOptions["onStatus"]; finish: (result: MediaTaskResult) => void; fail: (error: unknown) => void };
+type PendingMediaTask = { directory: string; failedAt?: number; resume?: boolean; onStatus?: NodeMediaTaskOptions["onStatus"]; finish: (result: MediaTaskResult, status: NodeMediaTaskStatus) => void; fail: (error: unknown) => void };
 const mediaTasksKey = Symbol.for("toonflow.nodeMediaTasks.v2");
 const mediaTasksHost = globalThis as typeof globalThis & { [mediaTasksKey]?: ReturnType<typeof createMediaTasks> };
 // ACT: 图片、视频等独立 UMD 共用短轮询；每批最多 100 项，不按节点占用长连接。
@@ -210,7 +211,7 @@ function createMediaTasks() {
               task.failedAt = undefined;
               try { await task.onStatus?.(item); }
               catch (error) { task.fail(error); continue; }
-              if (item.result) task.finish(item.result);
+              if (item.result) task.finish(item.result, item);
             }
           } catch (error) {
             // 服务端明确拒绝（4xx）时立即结束并显示服务端的说明，例如项目已移入回收站的 404。以下 4xx 仍按临时故障等待：
@@ -257,10 +258,14 @@ function createMediaTasks() {
         directory,
         resume,
         onStatus: options.onStatus,
-        finish(result) {
+        finish(result, status) {
           cleanup();
           if (result.code === 200 && result.data) resolve(result.data);
-          else reject(new Error(result.message || "媒体生成失败"));
+          else reject(Object.assign(new Error(result.message || "媒体生成失败"), {
+            status: result.code,
+            mediaTaskState: status.state,
+            mediaTaskResumable: status.state === "interrupted" && status.resumable === true,
+          }));
         },
         fail(error) { cleanup(); reject(error); },
       };
@@ -440,12 +445,21 @@ export function useNodeAi(options: { onModelsChanged?: () => unknown } = {}) {
       headers: { "Content-Type": "application/json", "x-toonflow-workspace": "1" },
       body: JSON.stringify({ ...input, mediaType, taskId, nodeId: options.nodeId, canvasPath: options.canvasPath }), signal: AbortSignal.timeout(30000),
     }).then(response => readResult<{ taskId: string }>(response).catch(error => {
-      // 仅标记提交响应的明确拒绝；取消请求和后续状态查询失败不能释放任务身份。
-      if (!waitingSignal.aborted && error instanceof Error && [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(response.status)) {
-        Object.assign(error, { mediaTaskRejected: true });
+      // 仅标记提交响应的明确拒绝；取消请求、断线、超时和 5xx 不能释放任务身份。
+      if (!waitingSignal.aborted && error instanceof Error) {
+        if ([400, 401, 402, 403, 404, 405, 413, 415, 422, 429].includes(response.status)) {
+          Object.assign(error, { mediaTaskRejected: true });
+        } else if (options.taskId) {
+          Object.assign(error, { mediaTaskDisconnected: true });
+        }
       }
       throw error;
-    })).then(async result => {
+    }), error => {
+      if (!waitingSignal.aborted && options.taskId && error instanceof Error && (error as { mediaTaskRejected?: boolean }).mediaTaskRejected !== true) {
+        Object.assign(error, { mediaTaskDisconnected: true });
+      }
+      throw error;
+    }).then(async result => {
       if (options.isCancelled?.()) await cancelMedia(input.directory, taskId);
       return result;
     });

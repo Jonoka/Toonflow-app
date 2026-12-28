@@ -326,10 +326,18 @@ function publicData(task: MediaTask) {
   return data;
 }
 
+function isDownloadPending(task: MediaTask, canResume: boolean) {
+  if (!canResume) return false;
+  const { checkpoint } = task.record;
+  return !!checkpoint.assets?.length || (!!checkpoint.assetCount && checkpoint.files?.length === checkpoint.assetCount);
+}
+
 async function snapshot(task: MediaTask, owner?: Identity | null) {
   const { taskId, state, nodeId, canvasPath, result, createdAt } = task.record;
+  const canResume = await resumable(task);
+  const downloadPending = isDownloadPending(task, canResume);
   // 进行中的任务带上已用时长，按服务端时钟算好，不受浏览器时钟影响；节点据此显示“生成中(14s)”。
-  return { taskId, state, resumable: await resumable(task), nodeId, canvasPath, ...(state === "running" ? { elapsed: Math.max(0, Date.now() - createdAt) } : {}),
+  return { taskId, state, resumable: canResume, ...(downloadPending ? { downloadPending: true } : {}), nodeId, canvasPath, ...(state === "running" ? { elapsed: Math.max(0, Date.now() - createdAt) } : {}),
     ...(owner?.role === "user" ? {} : { providerData: publicData(task) }), ...(result ? { result } : {}) };
 }
 

@@ -55,7 +55,13 @@
             </modelSelect>
             <generationSettings v-model:language="data.language" v-model:sampleRate="data.sampleRate" v-model:format="data.format" v-model:other="data.other" :model="selectedModel" :disabled="busy || !selectedModel"
               @update:language="modelMemory.remember" @update:sampleRate="modelMemory.remember" @update:format="modelMemory.remember" @update:other="modelMemory.remember" />
-            <div class="generationActions">
+            <div v-if="pendingRecovery" class="generationActions">
+              <el-button text :disabled="cancelling || deleting || uploading || transcribing || actions?.processing"
+                @click="generationState.cancel().catch(error => showNodeError(error, '放弃任务失败'))">放弃任务</el-button>
+              <el-button :disabled="cancelling || deleting || uploading || transcribing || actions?.processing"
+                @click="generationState.resume().catch(error => showNodeError(error, pendingDownload ? '重试下载失败' : '音频任务复查失败'))">{{ pendingDownload ? "重试下载" : "恢复任务" }}</el-button>
+            </div>
+            <div v-else class="generationActions">
               <mediaPrice v-if="generationInput" :quote="mediaQuote" />
               <el-button
                 class="sendButton"
@@ -158,7 +164,7 @@ const generationInput = computed<Omit<NodeAudioRequest, "directory"> | undefined
 });
 const mediaQuote = useMediaPrice(ai, "audio", () => generationInput.value, selectedModel);
 const generationState = useNodeGeneration(outputs, () => generationController?.abort(), { ai, models, quote: mediaQuote });
-const { generating, running, costBlocked, pendingRecovery, cancelling } = generationState;
+const { generating, running, costBlocked, pendingRecovery, pendingDownload, cancelling } = generationState;
 const busy = computed(() => generating.value || uploading.value || deleting.value || transcribing.value || !!actions.value?.processing);
 watch(busy, value => { if (!value && modelsRefreshPending) void refreshProviderModels(); });
 const previewUrl = files.useFileUrl(outputFile, error => showNodeError(error, "音频读取失败"));
@@ -351,7 +357,7 @@ nodeTools.register({
 });
 nodeTools.register({
   name: "generateAudio",
-  description: "使用当前提示词、模型、语种、采样率、格式和可选参考图片或音频启动后台生成；图片与音频互斥且合计最多一个，文本不限；立即返回已开始，用 getGenerationStatus 查询结果、cancelGeneration 停止",
+  description: "使用当前提示词、模型、语种、采样率、格式和可选参考图片或音频启动后台生成；图片与音频互斥且合计最多一个，文本不限；立即返回已开始，用 getGenerationStatus 查询结果，可恢复的中断或下载失败用 resumeGeneration 恢复原任务，cancelGeneration 停止",
   parameters: z.strictObject({}),
   execute(_args, { signal }) {
     signal?.throwIfAborted();
