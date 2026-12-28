@@ -26,12 +26,17 @@ export function createS3Storage(options: S3StorageOptions): StorageBackend {
   const endpoint = new URL(options.endpoint);
   const host = options.virtualHostedStyle ? `${options.bucket}.${endpoint.host}` : endpoint.host;
   const label = "S3 ";
-  function send({ method, key, query = {}, headers = {}, body }: ObjectRequest) {
+  function send({ method, key, query = {}, headers = {}, body, signal }: ObjectRequest) {
     const datetime = new Date().toISOString().replace(/[-:]|\.\d{3}/g, "");
     const date = datetime.slice(0, 8);
     const payloadHash = sha256(body ?? "");
-    const signed: Record<string, string> = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value.trim()]));
-    Object.assign(signed, { host, "x-amz-content-sha256": payloadHash, "x-amz-date": datetime });
+    const sent: Record<string, string> = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value.trim()]));
+    Object.assign(sent, { "x-amz-content-sha256": payloadHash, "x-amz-date": datetime });
+    // 逐跳头 Connection 不参与 AWS4 签名。
+    const signed: Record<string, string> = {
+      ...Object.fromEntries(Object.entries(sent).filter(([name]) => name !== "connection")),
+      host,
+    };
     const names = Object.keys(signed).sort();
     // 路径里每段编码一次（S3 不做二次编码）；桶名不在域名里时放在路径最前面。
     const path = `/${options.virtualHostedStyle ? "" : `${options.bucket}/`}${percentEncode(key ?? "", true)}`;
@@ -42,8 +47,7 @@ export function createS3Storage(options: S3StorageOptions): StorageBackend {
     const stringToSign = ["AWS4-HMAC-SHA256", datetime, scope, sha256(canonicalRequest)].join("\n");
     const signingKey = hmac(hmac(hmac(hmac(`AWS4${options.secretAccessKey}`, date), options.region), "s3"), "aws4_request");
     const authorization = `AWS4-HMAC-SHA256 Credential=${options.accessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${createHmac("sha256", signingKey).update(stringToSign).digest("hex")}`;
-    const { host: _host, ...sent } = signed;
-    return fetch(`${endpoint.protocol}//${host}${path}${queryString ? `?${queryString}` : ""}`, { method, headers: { ...sent, authorization }, body: body as unknown as RequestInit["body"] });
+    return fetch(`${endpoint.protocol}//${host}${path}${queryString ? `?${queryString}` : ""}`, { method, headers: { ...sent, authorization }, body: body as unknown as RequestInit["body"], signal });
   }
   return createObjectStore({
     label, prefix: options.prefix, send,

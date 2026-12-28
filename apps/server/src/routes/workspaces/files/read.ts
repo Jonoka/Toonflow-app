@@ -15,6 +15,7 @@ export default router.get("/", validateFields({ directory: z.string().min(1).max
   let { path } = await u.workspaceFile.resolveWorkspaceFile(req, req.query.directory as string, req.query.path as string);
   const file = await lstat(path);
   if (!file.isFile()) throw Object.assign(new Error("只能读取文件"), { status: 400 });
+  let fileStat: typeof file | undefined = file;
   // 只要图片的像素尺寸：画布节点据此排版和显示分辨率，不必把原图读到页面里。
   if (req.query.imageSize === "true") {
     const size = await u.mediaThumbnail.readImageSize(path);
@@ -33,6 +34,8 @@ export default router.get("/", validateFields({ directory: z.string().min(1).max
       return;
     }
     path = thumbnail;
+    // 缩略图对应独立对象，交给发送器按真实路径独立 stat。
+    fileStat = undefined;
   }
   // 图片、音视频允许浏览器缓存，但每次使用前向服务端确认（内容没变只回 304）：同一文件被显示和生成缩略图各读一次时只传输一次，再次打开项目也不重新下载。
   // 其余文件不缓存，避免画布等数据读到旧内容；.ts 在类型表里是视频分片，实际多为源码，按普通文件处理。
@@ -58,5 +61,5 @@ export default router.get("/", validateFields({ directory: z.string().min(1).max
     res.json(success({ text, encoding, revision: createHash("sha256").update(bytes).digest("hex") }));
     return;
   }
-  await sendFile(res, path, { dotfiles: "allow" }, err => { if (err) next(err); });
+  await sendFile(res, path, { dotfiles: "allow", fileStat }, err => { if (err) next(err); });
 });

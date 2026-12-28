@@ -116,6 +116,40 @@
         <el-form-item :label="translate('上下文窗口')" for="upstreamTextContext"><el-input-number id="upstreamTextContext" v-model="textModel.contextWindow" :min="1" :precision="0" controlsPosition="right" /></el-form-item>
         <el-form-item :label="translate('最大输出 Token')" for="upstreamTextOutput"><el-input-number id="upstreamTextOutput" v-model="textModel.maxOutputTokens" :min="1" :precision="0" controlsPosition="right" /></el-form-item>
       </div>
+      <el-form-item class="reasoningMode" :label="translate('思考强度档位')">
+        <el-select :modelValue="getReasoningMode()" :aria-label="translate('思考强度配置方式')" @update:modelValue="setReasoningMode(String($event))">
+          <el-option :label="translate('继承模型目录')" value="inherit" />
+          <el-option :label="translate('禁用思考强度')" value="disabled" />
+          <el-option :label="translate('自定义档位')" value="custom" />
+        </el-select>
+      </el-form-item>
+      <div v-if="getReasoningMode() === 'custom'" class="reasoningSettings">
+        <div class="reasoningChoices" :aria-label="translate('支持的思考档位')">
+          <el-checkbox
+            v-for="level in thinkingLevels"
+            :key="level"
+            class="reasoningChoice"
+            border
+            :modelValue="hasReasoningLevel(level)"
+            @update:modelValue="setReasoningLevel(level, !!$event)">
+            {{ translate(thinkingLevelLabels[level]) }}
+          </el-checkbox>
+        </div>
+        <el-text type="info" size="small">{{ translate("勾选支持的档位并填写接口值；off 可留空，不指定强度值。") }}</el-text>
+        <div class="reasoningMappings">
+          <div v-for="level in thinkingLevels.filter(hasReasoningLevel)" :key="level" class="reasoningRow">
+            <div class="reasoningLevel">
+              <span>{{ translate(thinkingLevelLabels[level]) }}</span>
+              <span class="reasoningKey">{{ level }}</span>
+            </div>
+            <el-input
+              :modelValue="getReasoningValue(level)"
+              :placeholder="level === 'off' ? translate('留空使用协议默认值') : `${translate('接口值，例如')} ${level}`"
+              :aria-label="`${level} ${translate('接口值')}`"
+              @update:modelValue="setReasoningValue(level, String($event))" />
+          </div>
+        </div>
+      </div>
       <el-alert v-if="modelError" :title="modelError" type="error" :closable="false" />
     </el-form>
     <template #footer><el-button @click="textEditorVisible = false">{{ translate("取消") }}</el-button><el-button type="primary" @click="saveTextModel">{{ translate("保存") }}</el-button></template>
@@ -127,7 +161,7 @@ import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { translate } from "@toonflow/i18n/vue";
 import { modelIcon } from "@toonflow/model-icons";
 import { IconFolderOpen, IconPlus, IconTrash } from "@tabler/icons-vue";
-import { ElAlert, ElButton, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber, ElOption, ElScrollbar, ElSegmented, ElSelect, ElTabPane, ElTable, ElTableColumn, ElTabs, ElTag, ElText } from "element-plus";
+import { ElAlert, ElButton, ElCheckbox, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber, ElOption, ElScrollbar, ElSegmented, ElSelect, ElTabPane, ElTable, ElTableColumn, ElTabs, ElTag, ElText } from "element-plus";
 import formCreate, { readValidatedForm, type Api, type Options } from "@toonflow/forms";
 import { copyProviderRules } from "@toonflow/provider-web/providerRules";
 import modelEditor from "@toonflow/provider-web/modelEditor";
@@ -136,6 +170,7 @@ import { readmeRendererKey } from "@toonflow/multi-tenant-scaffold/admin/types";
 import type { ProviderConfiguration, ProviderDescription, ProviderInspection, ProviderKind, ProviderPreset } from "./providerTypes";
 import "element-plus/es/components/alert/style/css";
 import "element-plus/es/components/button/style/css";
+import "element-plus/es/components/checkbox/style/css";
 import "element-plus/es/components/dialog/style/css";
 import "element-plus/es/components/input-number/style/css";
 import "element-plus/es/components/scrollbar/style/css";
@@ -200,11 +235,24 @@ const loadingPreset = computed(() => presetsLoading.value || presetSourceLoading
 const presetReady = computed(() => method.value !== "preset" || !presetsLoading.value && !presetSourceLoading.value && !!presetId.value && sourcePresetId.value === presetId.value);
 const inspected = computed(() => !!description.value && source.value.trim() === inspectedSource.value.trim());
 const formOptions = computed<Options>(() => ({ form: { labelPosition: "top", disabled: busy.value }, submitBtn: false, resetBtn: false }));
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type ThinkingLevel = typeof thinkingLevels[number];
+type ReasoningEfforts = false | Partial<Record<ThinkingLevel, string | null>>;
+const thinkingLevelLabels: Record<ThinkingLevel, string> = {
+  off: "关闭",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最高",
+};
+
 const editingIndex = ref<number>();
 const editingModel = computed(() => editingIndex.value === undefined ? undefined : models.value[editingIndex.value]);
 const mediaEditorVisible = ref(false);
 const textEditorVisible = ref(false);
-const textModel = ref<{ id: string; label: string; contextWindow?: number; maxOutputTokens?: number }>({ id: "", label: "" });
+const textModel = ref<{ id: string; label: string; contextWindow?: number; maxOutputTokens?: number; reasoningEfforts?: ReasoningEfforts }>({ id: "", label: "" });
 const modelError = ref("");
 let inspectionRequest: AbortController | undefined;
 let presetsRequest: AbortController | undefined;
@@ -379,15 +427,50 @@ async function inspectSource(nextModels?: MediaProviderModel[]) {
   } finally { if (inspectionRequest === request) { inspectionRequest = undefined; inspecting.value = false; } }
 }
 
+function getReasoningMode() {
+  return textModel.value.reasoningEfforts === undefined ? "inherit" : textModel.value.reasoningEfforts === false ? "disabled" : "custom";
+}
+
+function setReasoningMode(mode: string) {
+  textModel.value.reasoningEfforts = mode === "inherit" ? undefined : mode === "disabled" ? false : {};
+}
+
+function hasReasoningLevel(level: ThinkingLevel) {
+  const efforts = textModel.value.reasoningEfforts;
+  return !!efforts && Object.hasOwn(efforts, level);
+}
+
+function getReasoningValue(level: ThinkingLevel) {
+  const efforts = textModel.value.reasoningEfforts;
+  return (efforts && efforts[level]) || "";
+}
+
+function setReasoningLevel(level: ThinkingLevel, enabled: boolean) {
+  const efforts: Partial<Record<ThinkingLevel, string | null>> = { ...(textModel.value.reasoningEfforts || {}) };
+  if (enabled) efforts[level] = level === "off" ? null : level;
+  else delete efforts[level];
+  textModel.value.reasoningEfforts = efforts;
+}
+
+function setReasoningValue(level: ThinkingLevel, value: string) {
+  textModel.value.reasoningEfforts = { ...(textModel.value.reasoningEfforts || {}), [level]: level === "off" && !value ? null : value };
+}
+
 function editModel(index?: number) {
   if (busy.value || !presetReady.value) return;
   editingIndex.value = index;
   if (props.kind === "media") { mediaEditorVisible.value = true; return; }
   const model = index === undefined ? undefined : models.value[index];
-  const original: Partial<MediaProviderModel> = model ?? {};
-  const { id, label, type, contextWindow, maxOutputTokens, ...extra } = original;
+  const original: Partial<MediaProviderModel & { reasoningEfforts?: ReasoningEfforts }> = model ?? {};
+  const { id, label, type, contextWindow, maxOutputTokens, reasoningEfforts, ...extra } = original;
   textModelExtra = extra;
-  textModel.value = { id: String(id ?? ""), label: String(label ?? ""), ...(typeof contextWindow === "number" ? { contextWindow } : {}), ...(typeof maxOutputTokens === "number" ? { maxOutputTokens } : {}) };
+  textModel.value = {
+    id: String(id ?? ""),
+    label: String(label ?? ""),
+    ...(typeof contextWindow === "number" ? { contextWindow } : {}),
+    ...(typeof maxOutputTokens === "number" ? { maxOutputTokens } : {}),
+    ...(reasoningEfforts !== undefined ? { reasoningEfforts: clone(reasoningEfforts) } : {}),
+  };
   modelError.value = "";
   textEditorVisible.value = true;
 }
@@ -397,10 +480,30 @@ function saveTextModel() {
   const label = textModel.value.label.trim();
   if (!id || !label) { modelError.value = translate("请填写显示名称和模型 ID"); return; }
   if (models.value.some((model, index) => index !== editingIndex.value && model.id === id)) { modelError.value = translate("模型 ID 不能重复"); return; }
-  const { contextWindow, maxOutputTokens } = textModel.value;
+  const { contextWindow, maxOutputTokens, reasoningEfforts } = textModel.value;
   if ([contextWindow, maxOutputTokens].some(value => value != null && (!Number.isSafeInteger(value) || value < 1))) { modelError.value = translate("模型配置无效"); return; }
-  const model: MediaProviderModel = { ...textModelExtra, id, label, type: "text",
-    ...(contextWindow != null ? { contextWindow } : {}), ...(maxOutputTokens != null ? { maxOutputTokens } : {}) };
+  let normalizedEfforts: ReasoningEfforts | undefined = reasoningEfforts;
+  if (reasoningEfforts && typeof reasoningEfforts === "object") {
+    const entries = Object.entries(reasoningEfforts);
+    if (!entries.some(([level]) => level !== "off")) {
+      modelError.value = translate("请至少启用一个思考档位，或选择继承目录 / 禁用");
+      return;
+    }
+    if (entries.some(([level, value]) => !(level === "off" && value === null) && (typeof value !== "string" || !value.trim()))) {
+      modelError.value = translate("思考档位接口值不能为空，只有 off 可以留空");
+      return;
+    }
+    normalizedEfforts = Object.fromEntries(entries.map(([level, value]) => [level, value === null ? null : value.trim()])) as ReasoningEfforts;
+  }
+  const model: MediaProviderModel = {
+    ...textModelExtra,
+    id,
+    label,
+    type: "text",
+    ...(contextWindow != null ? { contextWindow } : {}),
+    ...(maxOutputTokens != null ? { maxOutputTokens } : {}),
+    ...(normalizedEfforts !== undefined ? { reasoningEfforts: normalizedEfforts } : {}),
+  };
   if (editingIndex.value === undefined) models.value.push(model);
   else models.value.splice(editingIndex.value, 1, model);
   textEditorVisible.value = false;
@@ -466,7 +569,45 @@ onBeforeUnmount(closeEditor);
   }
   .formError { margin-top: 16px; }
 }
-.textModelForm { .modelLimits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; .el-input-number { width: 100%; } } }
+.textModelForm {
+  .modelLimits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; .el-input-number { width: 100%; } }
+  .reasoningMode .el-select { width: 100%; }
+  .reasoningSettings {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 16px;
+
+    .reasoningChoices {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+
+      .reasoningChoice { margin: 0; }
+    }
+    .reasoningMappings {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+
+      .reasoningRow {
+        display: grid;
+        grid-template-columns: 112px minmax(0, 1fr);
+        align-items: center;
+        gap: 10px;
+
+        .reasoningLevel {
+          display: flex;
+          align-items: baseline;
+          gap: 6px;
+          color: var(--el-text-color-regular);
+
+          .reasoningKey { color: var(--el-text-color-secondary); font-family: ui-monospace, monospace; font-size: 12px; }
+        }
+      }
+    }
+  }
+}
 @media (max-width: 560px) {
   .providerContent .providerForm { .formGrid, .requestHeaders .headersEditor .headerRow { grid-template-columns: minmax(0, 1fr); } }
   .textModelForm .modelLimits { grid-template-columns: minmax(0, 1fr); }

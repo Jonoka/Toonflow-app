@@ -235,16 +235,19 @@ export function remote(path: unknown) {
         readFile: (options?: BufferEncoding | { encoding?: BufferEncoding | null } | null) => remote(path)!.readFile(options),
         stat: async () => stats(item),
         // 与本机句柄一样可以从句柄建读取流（autoClose、highWaterMark 等本机选项不适用，忽略）。
-        createReadStream: (options?: { start?: number; end?: number; encoding?: BufferEncoding }) =>
-          remote(path)!.createReadStream(options && { start: options.start, end: options.end, encoding: options.encoding }),
+        createReadStream: (options?: { start?: number; end?: number; encoding?: BufferEncoding; signal?: AbortSignal }) =>
+          remote(path)!.createReadStream(options && { start: options.start, end: options.end, encoding: options.encoding, signal: options.signal }),
         async close() {},
       } as unknown as promises.FileHandle;
     },
-    createReadStream(options?: BufferEncoding | { start?: number; end?: number; encoding?: BufferEncoding } | null) {
+    createReadStream(options?: BufferEncoding | { start?: number; end?: number; encoding?: BufferEncoding; signal?: AbortSignal } | null) {
       const settings = typeof options === "object" && options ? options : {};
       const range = settings.start === undefined && settings.end === undefined ? undefined
         : { start: settings.start ?? 0, end: settings.end === undefined ? undefined : settings.end + 1 };
-      const stream = Readable.fromWeb(backend.stream(key, range) as unknown as import("node:stream/web").ReadableStream<Uint8Array>);
+      const stream = Readable.fromWeb(
+        backend.stream(key, range) as unknown as import("node:stream/web").ReadableStream<Uint8Array>,
+        settings.signal ? { signal: settings.signal } : undefined,
+      );
       if (settings.encoding) stream.setEncoding(settings.encoding);
       return stream as unknown as native.ReadStream;
     },

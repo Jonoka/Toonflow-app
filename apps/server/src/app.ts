@@ -80,21 +80,28 @@ export async function createApp({
   setLocaleFallback(() => normalizeLocale((conf.get("settings", {}).ui as { language?: unknown } | undefined)?.language)
     ?? detectLocale([Intl.DateTimeFormat().resolvedOptions().locale]));
   // 用云端文件存储时插件以存储为准：先从存储取回插件和内置插件的安装标记，再装内置插件，装完再同步一次后加载路由。
-  const { pluginSyncTrigger, requestPluginSync, startPluginSync } = await import("@/utils/plugins/sync");
+  const { hasInitialPluginSync, pluginSyncTrigger, requestPluginSync, startPluginSync } = await import("@/utils/plugins/sync");
   await requestPluginSync();
-  if (dataDirectory && toolsRoot)
-    await initializePlugins(resolve(dataDirectory, "tools"), toolsRoot, /^[a-z][a-zA-Z0-9]*\.tool\.js$/, pluginRevision);
-  if (dataDirectory && nodesRoot) {
-    // 独立服务同版本换包时也要同步内置节点。桌面端已经传入构建摘要。
-    await initializePlugins(resolve(dataDirectory, "nodes"), nodesRoot, /^[a-z][a-zA-Z0-9]*\.umd\.js$/, pluginRevision, pluginRevision === appVersion);
+  if (hasInitialPluginSync()) {
+    if (dataDirectory && toolsRoot)
+      await initializePlugins(resolve(dataDirectory, "tools"), toolsRoot, /^[a-z][a-zA-Z0-9]*\.tool\.js$/, pluginRevision);
+    if (dataDirectory && nodesRoot) {
+      // 独立服务同版本换包时也要同步内置节点。桌面端已经传入构建摘要。
+      await initializePlugins(resolve(dataDirectory, "nodes"), nodesRoot, /^[a-z][a-zA-Z0-9]*\.umd\.js$/, pluginRevision, pluginRevision === appVersion);
+    }
+    if (dataDirectory && extRoot) {
+      const { default: initializeExt } = await import("@/utils/plugins/initializeExt");
+      await initializeExt(resolve(dataDirectory, "ext"), extRoot, pluginRevision);
+    }
+    // 技能首装与未自定义内置 workflow 安全原位升级；团队只补首次安装，保留用户修改。
+    if (dataDirectory && skillsRoot) {
+      const { default: initializeSkills } = await import("@/utils/plugins/initializeSkills");
+      await initializeSkills(resolve(dataDirectory, "skills"), skillsRoot, pluginRevision);
+    }
+    if (dataDirectory && agentsRoot) await initializePlugins(resolve(dataDirectory, "agents"), agentsRoot);
+  } else {
+    console.warn("[插件同步] 首轮拉取未完成，跳过内置插件初始化以避免覆盖云端存储");
   }
-  if (dataDirectory && extRoot) {
-    const { default: initializeExt } = await import("@/utils/plugins/initializeExt");
-    await initializeExt(resolve(dataDirectory, "ext"), extRoot, pluginRevision);
-  }
-  // ACT: 技能和团队只补首次安装，保留用户修改。
-  if (dataDirectory && skillsRoot) await initializePlugins(resolve(dataDirectory, "skills"), skillsRoot);
-  if (dataDirectory && agentsRoot) await initializePlugins(resolve(dataDirectory, "agents"), agentsRoot);
   await startPluginSync();
   const app = express();
   app.locals.appVersion = appVersion;

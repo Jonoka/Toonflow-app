@@ -14,6 +14,7 @@ import { detectMimeType, readPriceReference } from "@/utils/media/priceReference
 import { platformModels } from "@/utils/ai/platformModels";
 import type { EmptyModelReporter, MediaUpstream, PlatformTarget } from "@/utils/ai/platformModels";
 import { isEnabled } from "@/utils/multiTenant/mode";
+import { downloadMediaAsset, isRefreshableMediaDownloadError } from "@/utils/media/download";
 import type { TaskLog } from "@/utils/media/taskLog";
 
 const maxMediaSize = 100 * 1024 * 1024;
@@ -113,33 +114,7 @@ export async function readReference(cwd: string, reference: MediaReference, medi
 }
 
 async function downloadAsset(url: string, signal?: AbortSignal) {
-  if (!/^https?:\/\//i.test(url)) invalid("生成结果必须使用 HTTP 或 HTTPS 地址");
-  const response = await fetch(url, { signal });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(new Error(t`下载生成结果失败（HTTP ${response.status}）`), {
-      code: [401, 403, 404, 410].includes(response.status) ? "MEDIA_ASSET_URL_EXPIRED" : "MEDIA_ASSET_DOWNLOAD_FAILED",
-    });
-  }
-  if (Number(response.headers.get("content-length")) > maxMediaSize) {
-    await response.body?.cancel();
-    invalid("生成文件不能超过 100 MB");
-  }
-  const reader = response.body?.getReader();
-  if (!reader) invalid("生成结果为空");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxMediaSize) invalid("生成文件不能超过 100 MB");
-      chunks.push(value);
-    }
-  } finally { await reader.cancel(); }
-  return { bytes: Buffer.concat(chunks, size), mimeType: response.headers.get("content-type") ?? "" };
+  return downloadMediaAsset(url, { signal, maxBytes: maxMediaSize });
 }
 
 async function assetBytes(asset: MediaAsset, mediaType: "image" | "video" | "audio", signal?: AbortSignal) {
@@ -452,13 +427,31 @@ async function executeMedia(
       const existing = saved.get(index);
       if (existing) { result.push(existing); continue; }
       let content: Awaited<ReturnType<typeof assetBytes>>;
-      try { content = await assetBytes(assets[index]!, mediaType, signal); }
+      const currentAsset = assets[index]!;
+      try { content = await assetBytes(currentAsset, mediaType, signal); }
       catch (cause) {
-        if (refreshed || !checkpoint?.providerData || (cause as { code?: string } | null)?.code !== "MEDIA_ASSET_URL_EXPIRED") throw cause;
-        // 下载地址过期时只重新查询原任务一次，不重提生成，也不无限重试同一失效地址。
-        assets = await resumeAssets();
+        if (
+          refreshed
+          || signal?.aborted
+          || !checkpoint?.providerData
+          || currentAsset.type !== "url"
+          || isMediaTaskFailed(cause)
+          || !isRefreshableMediaDownloadError(cause, signal)
+        ) throw cause;
+        // 链接过期、下载失败、空文件、截断、区间或长度异常、连接复位或超时时，只按原任务凭据查询刷新一次，
+        // 绝不重提生成或重复结算；已有结果时刷新异常保留原 checkpoint 供后续手动重试。
+        let refreshedAssets: MediaAsset[];
+        try {
+          refreshedAssets = await resumeAssets();
+        } catch (refreshCause) {
+          if (signal?.aborted) throw refreshCause;
+          if (isMediaTaskFailed(refreshCause)) throw cause;
+          throw refreshCause;
+        }
+        signal?.throwIfAborted();
         refreshed = true;
-        if (!Array.isArray(assets) || assets.length !== checkpoint.assetCount) invalid("恢复任务的结果数量发生变化");
+        if (!Array.isArray(refreshedAssets) || refreshedAssets.length !== checkpoint.assetCount) invalid("恢复任务的结果数量发生变化");
+        assets = refreshedAssets;
         await task!.save({ assets: resumableAssets(assets, mediaType) });
         content = await assetBytes(assets[index]!, mediaType, signal);
       }

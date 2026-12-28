@@ -5,6 +5,7 @@ import type { PlatformOutcome, PlatformRunFailure, PlatformSettlement } from "@/
 import { validateFields } from "@/lib/middleware";
 import u from "@/utils";
 import { translateMessage, validationOptions } from "@/lib/i18n";
+import { thinkingLevels } from "@/lib/modelReasoning";
 import { errorFromCause } from "@/lib/responseFormat";
 
 const textPart = z.object({ type: z.literal("text"), text: z.string(), textSignature: z.string().optional() });
@@ -56,6 +57,7 @@ const contextSchema: z.ZodType<Context> = z.object({
 const inputSchema = z.object({
   providerId: z.string().min(1), modelId: z.string().min(1),
   requestId: z.uuid().optional(),
+  thinkingLevel: z.enum(thinkingLevels).optional(),
   context: contextSchema,
   directory: z.string().min(1).max(4096).optional(),
   references: z.array(u.ai.aiReferenceSchema).max(32).optional(),
@@ -64,6 +66,7 @@ const inputSchema = z.object({
 export default Router().post("/", validateFields(inputSchema.shape), async (req, res) => {
   const input = inputSchema.parse(req.body, validationOptions());
   const configured = await u.ai.getConfiguredModel(input.providerId, input.modelId);
+  u.ai.resolveAiThinkingLevel(configured, input.thinkingLevel);
   const controller = new AbortController();
   const identity = u.multiTenant.requestIdentity(req);
   let billing: PlatformSettlement | undefined;
@@ -102,7 +105,7 @@ export default Router().post("/", validateFields(inputSchema.shape), async (req,
       res.flushHeaders();
     }
     controller.signal.throwIfAborted();
-    stream = u.ai.streamAi(current, input.context, controller.signal, references);
+    stream = u.ai.streamAi(current, input.context, controller.signal, references, input.thinkingLevel);
     clearInterval(heartbeat);
     heartbeat = setInterval(() => {
       if (!res.writableNeedDrain) write(": keepalive\n\n");

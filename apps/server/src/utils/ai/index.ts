@@ -1,7 +1,9 @@
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
-import type { AssistantMessage, Context, Model, Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import { t } from "@/lib/i18n";
+import type { ThinkingLevel } from "@/lib/modelReasoning";
 import { z } from "zod";
 import { readReference } from "@/utils/media/generation";
 import { createFileTransport, getUnsupportedFileText, type FileProvider } from "@/utils/ai/files";
@@ -214,16 +216,30 @@ export function portableTools(tools?: Tool[]) {
   });
 }
 
+export function resolveAiThinkingLevel(configured: ConfiguredModel, thinkingLevel?: ThinkingLevel): ThinkingLevel | undefined {
+  const effective = thinkingLevel === "off" && !configured.model.reasoningLevels.includes("off") ? undefined : thinkingLevel;
+  if (effective !== undefined && !configured.model.reasoningLevels.includes(effective)) {
+    throw Object.assign(new Error(t`模型 ${configured.model.label} 不支持推理等级 ${effective}`), { status: 400, code: "UNSUPPORTED_REASONING_EFFORT" });
+  }
+  return effective;
+}
+
 export function streamAi(
   configured: ConfiguredModel,
   context: Context,
   signal: AbortSignal,
   references: Awaited<ReturnType<typeof readAiReferences>> = [],
+  thinkingLevel?: ThinkingLevel,
 ) {
   const { provider, model: configuredModel, baseUrl } = configured;
+  const effectiveThinkingLevel = resolveAiThinkingLevel(configured, thinkingLevel);
+  const reasoningEnabled = effectiveThinkingLevel !== undefined && configuredModel.reasoning;
   const model: Model<typeof provider.protocol> = {
     id: configuredModel.id, name: configuredModel.label, provider: "toonflow", api: provider.protocol, baseUrl,
-    reasoning: false, input: ["text", "image"],
+    reasoning: reasoningEnabled,
+    thinkingLevelMap: configuredModel.thinkingLevelMap,
+    ...(reasoningEnabled && configuredModel.compat ? { compat: configuredModel.compat as Model<typeof provider.protocol>["compat"] } : {}),
+    input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: configuredModel.contextWindow,
     maxTokens: configuredModel.maxOutputTokens,
@@ -240,10 +256,14 @@ export function streamAi(
       // ACT: 对外只留逻辑身份；同一路由版本进入 SDK 时恢复内部身份，避免工具循环误判跨模型而丢弃推理签名。
       ? { ...message, provider: model.provider, model: model.id } : message),
   } : context;
+  const reasoningOption = reasoningEnabled && effectiveThinkingLevel !== "off"
+    ? { reasoning: effectiveThinkingLevel as NonNullable<SimpleStreamOptions["reasoning"]> }
+    : {};
   const stream = aiApis[provider.protocol].streamSimple(model, { ...requestContext, tools: portableTools(context.tools) }, {
     apiKey: provider.apiKey,
     headers: provider.headers,
     ...getLocalModelAuth(configured),
+    ...reasoningOption,
     signal,
     ...(configured.route ? { maxTokens: configuredModel.maxOutputTokens } : {}),
     // 此入口没有 AgentSession，仅重试尚未交付响应的请求，已输出的流不能直接拼接重放。

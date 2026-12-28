@@ -208,6 +208,12 @@ async function syncOnce() {
 let running: Promise<void> | undefined;
 let pending = false;
 let knownRevision: string | undefined;
+let initialSyncCompleted = false;
+
+/** 云端存储启动时首轮拉取是否已成功完成；仅使用本机磁盘时始终为 true。 */
+export function hasInitialPluginSync() {
+  return !cloudStorageRoot() || initialSyncCompleted;
+}
 
 /** 请求一次同步；正在同步时排在它后面再跑一次。只用本机磁盘时什么都不做。 */
 export function requestPluginSync(finishingWrite = false) {
@@ -217,7 +223,10 @@ export function requestPluginSync(finishingWrite = false) {
   async function sync() {
     do {
       pending = false;
-      try { await syncOnce(); }
+      try {
+        await syncOnce();
+        initialSyncCompleted = true;
+      }
       catch (error) { console.error("[插件同步] 同步失败", error); }
     } while (pending && deploymentReady());
   }
