@@ -342,7 +342,8 @@ export async function joinRoom(req: Request, streamId: string, reference: string
   clients.set(client, room);
   stream.clients.add(client);
   if (member) {
-    write(subscriber, { type: "hello", client, peer: client, name: member.userName });
+    // peer 保持每连接唯一标识供协同事件、光标与离线判定使用；owner 为稳定成员归属标识，供媒体任务恢复核对。
+    write(subscriber, { type: "hello", client, peer: client, owner: `user:${member.id}`, name: member.userName });
     for (const [id, other] of room.clients) {
       const peer = requestIdentity(other.stream.owner!);
       if (!peer || peer.id === member.id) continue;

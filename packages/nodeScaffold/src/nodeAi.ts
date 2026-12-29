@@ -166,10 +166,23 @@ export type NodeMediaTaskOptions = {
   taskId?: string;
   nodeId?: string;
   canvasPath?: string;
+  /** 单独发起状态查询，不与同目录其他任务拼批（用于旧画布归属探测，避免单条 403 影响同批其他任务）。 */
+  isolated?: boolean;
+  /** 首提尚在落盘窗口内的截止时间戳（毫秒）；此前收到 404 不视为终态失败，继续轮询。 */
+  notFoundUntil?: number;
   onStatus?: (status: NodeMediaTaskStatus) => void | Promise<void>;
   isCancelled?: () => boolean;
 };
-type PendingMediaTask = { directory: string; failedAt?: number; resume?: boolean; onStatus?: NodeMediaTaskOptions["onStatus"]; finish: (result: MediaTaskResult, status: NodeMediaTaskStatus) => void; fail: (error: unknown) => void };
+type PendingMediaTask = {
+  directory: string;
+  failedAt?: number;
+  resume?: boolean;
+  isolated?: boolean;
+  notFoundUntil?: number;
+  onStatus?: NodeMediaTaskOptions["onStatus"];
+  finish: (result: MediaTaskResult, status: NodeMediaTaskStatus) => void;
+  fail: (error: unknown) => void;
+};
 const mediaTasksKey = Symbol.for("toonflow.nodeMediaTasks.v2");
 const mediaTasksHost = globalThis as typeof globalThis & { [mediaTasksKey]?: ReturnType<typeof createMediaTasks> };
 // ACT: 图片、视频等独立 UMD 共用短轮询；每批最多 100 项，不按节点占用长连接。
@@ -189,9 +202,14 @@ function createMediaTasks() {
     timer = undefined;
     polling = true;
     try {
-      const groups = new Map([...pending.values()].map(task => [JSON.stringify([task.directory, !!task.resume]), { directory: task.directory, resume: !!task.resume }]));
-      for (const { directory, resume } of groups.values()) {
-        const taskIds = [...pending].filter(([, task]) => task.directory === directory && !!task.resume === resume).map(([id]) => id);
+      const groups = new Map([...pending.entries()].map(([id, task]) => [
+        JSON.stringify([task.directory, !!task.resume, task.isolated ? id : ""]),
+        { directory: task.directory, resume: !!task.resume, isolatedId: task.isolated ? id : undefined },
+      ]));
+      for (const { directory, resume, isolatedId } of groups.values()) {
+        const taskIds = isolatedId !== undefined
+          ? (pending.has(isolatedId) ? [isolatedId] : [])
+          : [...pending].filter(([, task]) => task.directory === directory && !!task.resume === resume && !task.isolated).map(([id]) => id);
         for (let offset = 0; offset < taskIds.length; offset += 100) {
           const batch = taskIds.slice(offset, offset + 100).filter(id => pending.has(id));
           if (!batch.length) continue;
@@ -207,8 +225,13 @@ function createMediaTasks() {
               if (!task || task !== waitingTasks.get(id)) continue;
               const item = byId.get(id);
               if (!item) throw new Error("生成任务响应不完整，请重试");
-              task.resume = false;
               task.failedAt = undefined;
+              // 首提写入画布后、服务端落盘前的极短竞态窗口内收到 404 时继续等待，避免同账号其他窗口误取消。
+              if (item.state === "interrupted" && item.resumable === false && item.result?.code === 404 && task.notFoundUntil && Date.now() < task.notFoundUntil) {
+                continue;
+              }
+              task.notFoundUntil = undefined;
+              task.resume = false;
               try { await task.onStatus?.(item); }
               catch (error) { task.fail(error); continue; }
               if (item.result) task.finish(item.result, item);
@@ -257,6 +280,8 @@ function createMediaTasks() {
       const task: PendingMediaTask = {
         directory,
         resume,
+        isolated: options.isolated,
+        notFoundUntil: options.notFoundUntil,
         onStatus: options.onStatus,
         finish(result, status) {
           cleanup();

@@ -4,7 +4,7 @@ import { onPageEvent, pageStream } from "@/lib/pageEvents";
 
 export type CollabPayload = { type: string; [key: string]: unknown };
 export type CollabEvent =
-  | { type: "hello"; client: string; peer: string; name: string }
+  | { type: "hello"; client: string; peer: string; owner?: string; name: string }
   | { type: "message"; peer: string; name: string; client: string; payload: CollabPayload }
   | { type: "join"; peer: string; name: string; older: boolean }
   | { type: "leave"; client?: string; peer?: string; graceful?: boolean };
@@ -100,8 +100,9 @@ function openStream() {
 export function connectCollab(directory: string) {
   const key = crypto.randomUUID();
   const client = shallowRef("");
-  // 单机使用本机标识，团队使用服务端分配的连接编号。
+  // 单机使用本机标识，团队使用服务端分配的连接编号；owner 单独表示媒体任务归属方（多租户按成员账号稳定不变）。
   const peer = shallowRef("");
+  const owner = shallowRef("");
   const peers = shallowReactive(new Map<string, string>());
   const clients = shallowReactive(new Map<string, CollabClient>());
   const listeners = new Set<(event: CollabEvent) => void>();
@@ -117,6 +118,7 @@ export function connectCollab(directory: string) {
       if (client.value && client.value !== event.client) leaveClient(client.value);
       client.value = joined = event.client;
       peer.value = event.peer;
+      owner.value = event.owner || event.peer;
     } else if (event.type === "join") peers.set(event.peer, event.name);
     else if (event.type === "message" && event.payload.type === "presence") {
       const presence = readPresence(event.payload);
@@ -186,5 +188,5 @@ export function connectCollab(directory: string) {
     lifetime.abort();
   }
 
-  return { client, peer, peers, clients, send, on, close };
+  return { client, peer, owner, peers, clients, send, on, close };
 }

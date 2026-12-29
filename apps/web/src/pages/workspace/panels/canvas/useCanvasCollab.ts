@@ -81,6 +81,7 @@ export function useCanvasCollab(options: CollabOptions) {
   const nodeListeners = new Map<string, Set<(payload: unknown) => void>>();
   if (room) provide("nodeCollab", {
     peer: () => room.peer.value,
+    owner: () => room.owner.value,
     onReconnect(listener) {
       // 等加入房间后再补存，成功时才能把独立文件的新版本通知其他人。
       let disconnected = pageStreamError.value;

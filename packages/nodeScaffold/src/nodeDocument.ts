@@ -31,13 +31,15 @@ export function useNodeProject() {
 }
 
 /**
- * 多人协同（谁改谁存）：未协同时为 undefined。`peer()` 是本机标识，连上前为空字符串；
+ * 多人协同（谁改谁存）：未协同时为 undefined。`peer()` 是连接/本机标识，连上前为空字符串；
+ * `owner()` 是媒体任务归属标识（单机同 `peer()`，多租户为稳定成员标识，缺失时回退到 `peer()`）；
  * `send` 把存在画布 JSON 之外的内容（如独立文件里的正文）发给打开同一画布的其他人，须在本人落盘后发送；
  * `on` 接收对方的内容，收到的内容已由对方保存，只更新界面，不再写盘。返回取消监听的函数。
  * `onReconnect` 在断线恢复后通知节点同步独立文件。
  */
 export type NodeCollabContext = {
   peer(): string;
+  owner?(): string;
   send(nodeId: string, payload: unknown): void;
   on(nodeId: string, listener: (payload: unknown) => void): () => void;
   onReconnect(listener: () => void): () => void;

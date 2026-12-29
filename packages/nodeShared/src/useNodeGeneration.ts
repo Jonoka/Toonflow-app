@@ -17,14 +17,18 @@ export type NodeGenerationTask = {
   providerId: string;
   modelId: string;
   state: "submitting" | NonNullable<NodeMediaTaskStatus["state"]>;
+  /** 任务提交时间戳（毫秒），用于在首提落盘竞态窗口内避免同账号其他窗口早到 404 误取消。 */
+  submittedAt?: number;
   resumable?: boolean;
   downloadPending?: boolean;
   providerData?: unknown;
   recoveryData?: unknown;
   applied?: boolean;
-  /** 多人协同时提交任务的成员；只有提交方的服务端能复查和取消。 */
+  /** 多人协同时提交任务的归属方（单机为本机标识，多租户为稳定成员标识）；只有归属方能复查和取消。 */
   peer?: string;
 };
+
+const submittingGraceMs = 15000;
 
 type GenerationOptions = {
   ai: ReturnType<typeof useNodeAi>;
@@ -64,12 +68,26 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   const progress = shallowRef<{ startedAt: number }>();
   const error = ref("");
   const cancelling = ref(false);
-  // 多人协同：其他成员的任务只显示进行中，本机不复查、不取消服务端任务，结果随对方的画布修改同步过来；停止只标记取消，由提交方取消服务端任务。
-  const foreign = (task: NodeGenerationTask) => !!task.peer && task.peer !== (collab?.peer() ?? "");
-  const remoteRunning = computed(() => needsRecovery() && savedTasks().some(foreign));
+  // 多人协同：使用任务归属标识（owner，旧宿主回退 peer）；多租户旧画布中的无前缀 peer 或空 peer 需先隔离探测一次归属，遇 403 保留原任务并记为他人任务。
+  const ownerId = () => collab?.owner?.() || collab?.peer() || "";
+  const isMultiTenantOwner = () => ownerId().startsWith("user:");
+  const unverifiedOwner = (task: NodeGenerationTask) => isMultiTenantOwner() && !task.peer?.startsWith("user:");
+  const confirmedForeignTasks = ref(new Set<string>());
+  const foreign = (task: NodeGenerationTask) => {
+    if (confirmedForeignTasks.value.has(task.taskId)) return true;
+    if (!task.peer) return false;
+    const current = ownerId();
+    if (!current) return true;
+    if (task.peer === current) return false;
+    if (unverifiedOwner(task)) return false;
+    return true;
+  };
+  const foreignRunning = (task: NodeGenerationTask) => foreign(task) && (task.state === "submitting" || task.state === "running");
+  const remoteRunning = computed(() => needsRecovery() && savedTasks().some(foreignRunning));
+  const foreignPending = computed(() => needsRecovery() && savedTasks().some(foreign));
   const running = computed(() => status.value === "running" || remoteRunning.value);
   const generating = computed(() => status.value === "preparing" || running.value);
-  const pendingRecovery = computed(() => !generating.value && needsRecovery());
+  const pendingRecovery = computed(() => !generating.value && !foreignPending.value && needsRecovery());
   const canRetryApply = computed(() => {
     const tasks = savedTasks();
     return tasks.length > 0 && tasks.every(task => task.state === "succeeded" && !task.applied && options?.retryApply?.(task));
@@ -121,9 +139,11 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
       if (tasks.length && tasks.every(task => task.state === "succeeded" && task.applied)) {
         return { ...getStatus(), resumed: false };
       }
+      if (foreignPending.value) {
+        throw new Error(remoteRunning.value ? "其他成员正在处理此节点任务，请等待完成" : "该节点有其他成员未完成的生成任务，请等待其恢复或放弃");
+      }
       if (!pendingRecovery.value) throw new Error("当前节点没有可恢复的生成任务");
       if (!options || !getPersistence?.()) throw new Error("画布尚未就绪，无法恢复生成任务");
-      if (tasks.some(foreign)) throw new Error("其他成员正在处理此节点任务，请等待完成");
       void resume().catch(error => { if (!lifetime.signal.aborted) showNodeError(error, "生成任务恢复失败"); });
       return { ...getStatus(), resumed: true };
     },
@@ -158,11 +178,36 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     return task.state === "failed" || task.state === "cancelled" || (task.state === "interrupted" && task.resumable === false);
   }
 
+  function markForeignTasks(tasks: readonly NodeGenerationTask[]) {
+    const next = new Set(confirmedForeignTasks.value);
+    for (const task of tasks) next.add(task.taskId);
+    confirmedForeignTasks.value = next;
+  }
+
+  function isForeignProbeDenied(failure: unknown) {
+    const info = failure as { status?: number; response?: { status?: number } } | null;
+    const code = info?.status ?? info?.response?.status;
+    return code === 403 && savedTasks().some(unverifiedOwner);
+  }
+
+  function submittingNotFoundUntil(task: NodeGenerationTask) {
+    if (task.state !== "submitting") return undefined;
+    const now = Date.now();
+    // 兼顾跨设备时钟偏移与旧画布无 submittedAt 的场景：截止时间受本机当前时间上界约束，避免无限等待。
+    const startedAt = typeof task.submittedAt === "number" && Number.isFinite(task.submittedAt)
+      ? Math.min(task.submittedAt, now)
+      : now;
+    const deadline = startedAt + submittingGraceMs;
+    return deadline > now ? deadline : undefined;
+  }
+
   function shouldPreserveRecovery(failure: unknown) {
     if (canRetryApply.value) return true;
     const tasks = savedTasks();
     if (!tasks.length || tasks.some(isTerminalTask)) return false;
-    const info = failure as { mediaTaskResumable?: boolean; mediaTaskDisconnected?: boolean } | null;
+    const info = failure as { status?: number; response?: { status?: number }; mediaTaskResumable?: boolean; mediaTaskDisconnected?: boolean } | null;
+    const code = info?.status ?? info?.response?.status;
+    if (code === 403 && isMultiTenantOwner()) return true;
     return info?.mediaTaskResumable === true || info?.mediaTaskDisconnected === true;
   }
 
@@ -172,13 +217,14 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     const tasks = savedTasks().filter(isPending);
     const context = getPersistence?.();
     if (!options || !tasks.length || !context || lifetime.signal.aborted || findNode(id) !== node) return;
+    if (tasks.some(foreign)) return;
     for (const task of tasks) {
       task.state = "failed";
       task.resumable = false;
       task.downloadPending = undefined;
     }
-    // 清理失败不覆盖原始错误，未落盘时下次打开仍按 ID 复查；归属无效或项目已移动的任务只在本节点结束，不请求服务端。
-    await Promise.all(tasks.filter(task => ownsTask(task, context)).map(task => options.ai.cancelMedia(task.directory, task.taskId).catch(() => {})));
+    // 清理失败不覆盖原始错误，未落盘时下次打开仍按 ID 复查；归属无效、未证实归属或项目已移动的任务只在本节点结束，不请求服务端取消。
+    await Promise.all(tasks.filter(task => ownsTask(task, context) && !unverifiedOwner(task)).map(task => options.ai.cancelMedia(task.directory, task.taskId).catch(() => {})));
     await context.save().catch(() => {});
   }
 
@@ -190,9 +236,11 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     }
   }
 
-  function taskOptions(task: NodeGenerationTask, context: NodePersistenceContext, signal: AbortSignal) {
+  function taskOptions(task: NodeGenerationTask, context: NodePersistenceContext, signal: AbortSignal, resuming = false) {
     return {
       taskId: task.taskId, nodeId: id, canvasPath: task.canvasPath,
+      isolated: resuming && unverifiedOwner(task),
+      notFoundUntil: resuming ? submittingNotFoundUntil(task) : undefined,
       isCancelled: () => task.state === "cancelled",
       async onStatus(value: NodeMediaTaskStatus) {
         // 其他成员停止了本人提交的任务，由本机取消服务端任务。
@@ -204,12 +252,14 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         if (typeof value.elapsed === "number" && savedTasks()[0]?.taskId === task.taskId) {
           progress.value = { startedAt: Math.min(progress.value?.startedAt ?? Infinity, Date.now() - value.elapsed) };
         }
-        const before = JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData]);
+        const before = JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData, task.peer]);
         if (value.state) task.state = value.state;
         if (value.resumable !== undefined) task.resumable = value.resumable;
         task.downloadPending = value.downloadPending === true ? true : undefined;
         if (value.providerData !== undefined) task.providerData = value.providerData;
-        if (before !== JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData])) {
+        const currentOwner = ownerId();
+        if (unverifiedOwner(task) && currentOwner) task.peer = currentOwner;
+        if (before !== JSON.stringify([task.state, task.resumable, task.downloadPending, task.providerData, task.peer])) {
           const current = getPersistence?.();
           if (!current) throw new Error("画布已关闭，无法保存任务状态");
           await current.save(signal);
@@ -240,6 +290,9 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   async function generateBatch<T extends MediaType>(mediaType: T, items: readonly { input: GenerationRequest; recoveryData?: unknown }[], signal: AbortSignal) {
     if (!options) throw new Error("节点未提供媒体生成能力");
     if (!items.length) throw new Error("没有可提交的生成任务");
+    if (foreignPending.value) {
+      throw new Error(remoteRunning.value ? "其他成员正在处理此节点任务，请等待完成" : "该节点有其他成员未完成的生成任务，请等待其恢复或放弃");
+    }
     if (needsRecovery()) throw new Error("当前节点仍有未确认的生成任务，已结束该任务，请重新生成");
     const context = execution ? execution.context : getPersistence?.();
     if (!context || items.some(item => item.input.directory !== context.directory)) throw new Error("画布尚未就绪，无法保存生成任务");
@@ -260,14 +313,19 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     );
     const current = getPersistence?.();
     if (!confirmed || waitingSignal.aborted || findNode(id) !== node || current?.directory !== context.directory || current.canvasPath !== context.canvasPath) throw costCancelled;
+    if (foreignPending.value) {
+      throw new Error(remoteRunning.value ? "其他成员正在处理此节点任务，请等待完成" : "该节点有其他成员未完成的生成任务，请等待其恢复或放弃");
+    }
     if (needsRecovery()) throw new Error("节点正在生成，请等待完成");
     status.value = "running";
     progress.value = { startedAt: Date.now() };
+    const currentOwner = ownerId();
+    const submittedAt = Date.now();
     const created = requests.map((request, index): NodeGenerationTask => ({
       taskId: crypto.randomUUID(), directory: context.directory, canvasPath: context.canvasPath, nodeId: id,
-      mediaType, providerId: request.providerId, modelId: request.modelId, state: "submitting",
+      mediaType, providerId: request.providerId, modelId: request.modelId, state: "submitting", submittedAt,
       ...(recoveries[index] === undefined ? {} : { recoveryData: recoveries[index] }),
-      ...(collab?.peer() ? { peer: collab.peer() } : {}),
+      ...(currentOwner ? { peer: currentOwner } : {}),
     }));
     savedData.value.mediaTask = created.length === 1 ? created[0] : created;
     const tasks = savedTasks();
@@ -333,6 +391,12 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         status.value = "idle";
         return;
       }
+      if (active.taskId && active.taskId === savedTasks()[0]?.taskId && isForeignProbeDenied(failure)) {
+        markForeignTasks(savedTasks());
+        status.value = "idle";
+        error.value = "";
+        return;
+      }
       if (active.taskId && active.taskId === savedTasks()[0]?.taskId) {
         if (shouldPreserveRecovery(failure)) attemptedTaskId = active.taskId;
         else await release();
@@ -355,12 +419,14 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     const tasks = savedTasks();
     const context = getPersistence?.();
     if (!options || !tasks.length || !context || !needsRecovery()) return Promise.resolve();
-    if (tasks.some(foreign)) return Promise.reject(new Error("节点正在生成，请等待完成"));
+    if (tasks.some(foreign)) {
+      return Promise.reject(new Error(remoteRunning.value ? "其他成员正在处理此节点任务，请等待完成" : "该节点有其他成员未完成的生成任务，请等待其恢复或放弃"));
+    }
     recoveryController = new AbortController();
     const signal = AbortSignal.any([lifetime.signal, recoveryController.signal]);
     recovering = execute(async () => {
       if (!tasks.every(task => ownsTask(task, context))) throw new Error("保存的生成任务归属无效，无法恢复，请重新生成");
-      const results = await waitAll(tasks, signal, (task, _index, waiting) => options.ai.resumeMedia(task.directory, task.taskId, waiting, taskOptions(task, context, signal)));
+      const results = await waitAll(tasks, signal, (task, _index, waiting) => options.ai.resumeMedia(task.directory, task.taskId, waiting, taskOptions(task, context, signal, true)));
       for (const task of tasks) checkTask(task, context);
       if (tasks.every(task => task.applied)) return;
       const applied = options.recover ? await options.recover(results, tasks, signal) : results[0] ?? [];
@@ -391,9 +457,18 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
       const context = getPersistence?.();
       if (options && tasks.length && needsRecovery()) {
         if (!context) throw new Error("工作区已变化，无法取消此节点任务");
+        if (isMultiTenantOwner() && tasks.some(foreign)) throw new Error("只能由提交此任务的成员取消或放弃");
         // ACT: 项目移动后的旧任务仅在当前节点放弃，不请求原目录的后台任务。
-        if (!canRetryApply.value) {
-          await Promise.all(tasks.filter(task => task.directory === context.directory && !foreign(task)).map(task => options.ai.cancelMedia(task.directory, task.taskId)));
+        if (!canRetryApply.value || tasks.some(unverifiedOwner)) {
+          try {
+            await Promise.all(tasks.filter(task => task.directory === context.directory && !foreign(task)).map(task => options.ai.cancelMedia(task.directory, task.taskId)));
+          } catch (failure) {
+            if (isForeignProbeDenied(failure)) {
+              markForeignTasks(tasks);
+              throw new Error("只能由提交此任务的成员取消或放弃");
+            }
+            throw failure;
+          }
         }
         const current = getPersistence?.();
         if (savedTasks()[0]?.taskId === tasks[0]!.taskId && current?.directory === context.directory && findNode(id) === node) {
@@ -419,16 +494,16 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     }
   }
 
-  // 本机标识在协同连上后才确定，连上前带标识的任务暂不复查。
-  watch(() => [getPersistence?.()?.canvasPath, collab?.peer()] as const, ([path]) => {
+  // 本机归属在协同连上后才确定，连上前带标识的任务暂不复查。
+  watch(() => [getPersistence?.()?.canvasPath, ownerId(), savedTasks()[0]?.taskId] as const, ([path]) => {
     const task = savedTasks()[0];
-    if (!path || !options || !task || generating.value || !needsRecovery() || attemptedTaskId === task.taskId) return;
+    if (!path || !options || !task || generating.value || foreignPending.value || !needsRecovery() || attemptedTaskId === task.taskId) return;
     attemptedTaskId = task.taskId;
     void resume().catch(error => { if (!lifetime.signal.aborted) showNodeError(error, "生成任务恢复失败"); });
   }, { immediate: true, flush: "post" });
   watch(outputs, () => {
-    // 保留用户替换或编辑的输出；未决任务仍须复查完成，不能借此重新提交。
-    if (!generating.value && needsRecovery()) for (const task of savedTasks()) task.applied = true;
+    // 保留用户替换或编辑的输出；未决任务仍须复查完成，不能借此重新提交。他人未决任务不在这里改写。
+    if (!generating.value && !foreignPending.value && needsRecovery()) for (const task of savedTasks()) task.applied = true;
   }, { deep: true, flush: "sync" });
   onScopeDispose(() => lifetime.abort());
 
